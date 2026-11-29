@@ -260,19 +260,14 @@ def test_tolerance_join_matches_close_coordinates(tolerance_datasets):
     assert "C" not in matched_stations
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Known caveat, not fixed by this suite: the auto-tolerance "
-        "heuristic in yacc.py matches column names by substring "
-        "('lat', 'lon', 'x', 'y'), so a NUMERIC join key such as "
-        "'quantity' or 'category' (which contain 'y') silently gets a "
-        "0.0001 fuzzy-match tolerance instead of an exact join. This test "
-        "documents the behaviour; flip the expected value if/when it's "
-        "fixed."
-    ),
-    strict=True,
-)
 def test_numeric_column_with_y_in_its_name_is_not_silently_fuzzy_matched(tmp_path):
+    # Regression test: the auto-tolerance heuristic in yacc.py used to match
+    # column names by bare substring ('lat', 'lon', 'x', 'y'), so a NUMERIC
+    # join key such as "quantity" (which contains "y") silently got a
+    # 0.0001 fuzzy-match tolerance instead of an exact join - this used to
+    # be documented here as a known-bad xfail; it is now fixed by matching
+    # whole underscore/hyphen-delimited tokens instead of bare substrings
+    # (see _is_coordinate_like_column in yacc.py).
     import csv as csv_module
 
     left_path = str(tmp_path / "left_qty.csv")
@@ -294,8 +289,62 @@ def test_numeric_column_with_y_in_its_name_is_not_silently_fuzzy_matched(tmp_pat
         f"FROM {{csv:{left_path}}} AS A "
         f"JOIN {{csv:{right_path}}} AS B ON A.quantity = B.quantity;"
     )
-    # Expected (correct) behaviour: no match, because 10 != 10.00005 under
-    # an exact join. Currently this incorrectly DOES match, because
-    # "quantity" contains "y" and triggers the coordinate-tolerance
-    # heuristic - hence xfail(strict=True) above.
     assert len(df) == 0
+
+
+def test_numeric_column_containing_x_or_y_substring_is_not_fuzzy_matched(tmp_path):
+    # Broader regression coverage for the same fix, using column names that
+    # are common in real data and contain "x"/"y" as a substring without
+    # being whole-word matches: "salary" (contains "y") and "tax_rate"
+    # (contains "x"). Neither should trigger the coordinate tolerance.
+    import csv as csv_module
+
+    left_path = str(tmp_path / "left_salary.csv")
+    with open(left_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "salary"])
+        w.writerow([1, 50000.00001])
+        w.writerow([2, 60000.0])
+
+    right_path = str(tmp_path / "right_salary.csv")
+    with open(right_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id2", "salary"])
+        # Close to the first row's 50000.00001 but not equal.
+        w.writerow([100, 50000.00000])
+        w.writerow([200, 61000.0])
+
+    df = run_query(
+        f"SELECT A.id, B.id2 "
+        f"FROM {{csv:{left_path}}} AS A "
+        f"JOIN {{csv:{right_path}}} AS B ON A.salary = B.salary;"
+    )
+    assert len(df) == 0
+
+
+def test_coordinate_column_as_whole_token_still_gets_tolerance(tmp_path):
+    # A real coordinate column spelled as a whole token within an
+    # underscore-delimited name ("pos_x") must still be detected and get
+    # the fuzzy tolerance - the fix for the false-positive above must not
+    # turn into a false negative for legitimately-named coordinate columns.
+    import csv as csv_module
+
+    left_path = str(tmp_path / "left_pos.csv")
+    with open(left_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["name", "pos_x"])
+        w.writerow(["a", 10.0])
+
+    right_path = str(tmp_path / "right_pos.csv")
+    with open(right_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["name2", "pos_x"])
+        # Within the 0.0001 coordinate tolerance, but not exactly equal.
+        w.writerow(["b", 10.00005])
+
+    df = run_query(
+        f"SELECT A.name, B.name2 "
+        f"FROM {{csv:{left_path}}} AS A "
+        f"JOIN {{csv:{right_path}}} AS B ON A.pos_x = B.pos_x;"
+    )
+    assert len(df) == 1
