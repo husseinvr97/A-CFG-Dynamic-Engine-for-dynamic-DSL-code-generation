@@ -11,6 +11,33 @@ from app.core.errors import ParserError
 
 start = "start"
 
+# Operator precedence for boolean conditions, lowest to highest.
+#
+# Without this table, the grammar below has no way to resolve the
+# shift/reduce conflicts that come from "conditions AND conditions",
+# "conditions OR conditions" and "NOT conditions" all being able to
+# extend an already-reduced `conditions` - PLY resolves every such
+# conflict by always shifting (the LALR default), which groups a
+# multi-operator condition by raw left-to-right parse order instead of
+# by the "NOT, then AND, then OR" precedence every SQL-like language
+# uses. That silently changes which rows a query matches: confirmed
+# directly, `WHERE a == 1 AND b == 1 OR c == 1` was being parsed as
+# `a AND (b OR c)` instead of the conventional `(a AND b) OR c`, and
+# `WHERE NOT a == 1 AND b == 1` as `NOT (a AND b)` instead of
+# `(NOT a) AND b` - both change which rows come back on real data.
+#
+# Declaring precedence (OR lowest, AND next, NOT highest, matching
+# standard precedence) lets PLY resolve these conflicts the way a user
+# would expect instead of by shift-by-default, without touching the
+# grammar's shape or any other conflict (the COMMA/JOIN shift/reduce
+# conflicts elsewhere are unrelated to boolean operators and are left
+# exactly as they were - they already resolve correctly by shifting).
+precedence = (
+    ("left", "OR"),
+    ("left", "AND"),
+    ("right", "NOT"),
+)
+
 
 def p_start(p):
     """start : select

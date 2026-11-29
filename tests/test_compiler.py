@@ -61,6 +61,75 @@ def test_tail(datasets):
     assert df["name"].tolist() == ["Dan", "Eve"]
 
 
+# ---------------------------------------------------------------------------
+# AND/OR/NOT operator precedence
+#
+# Regression tests for a grammar bug where WHERE had no declared operator
+# precedence at all. PLY resolved the resulting shift/reduce conflicts by
+# always shifting (its LALR default), which grouped a multi-operator
+# condition by raw left-to-right parse order instead of the conventional
+# "NOT, then AND, then OR" precedence every SQL-like language uses -
+# silently changing which rows a query without explicit parentheses
+# matched. people.csv: Alice/doctor/5200, Bob/doctor/4800,
+# Cara/developer/6100, Dan/developer/5900, Eve/worker/3000.
+# ---------------------------------------------------------------------------
+
+
+def test_and_binds_tighter_than_or_without_parens(datasets):
+    # Correct precedence: (profession == "doctor" AND cost > 5000) OR profession == "worker"
+    #   Alice: doctor AND 5200>5000 -> True;  matches via the AND side
+    #   Eve:   worker                -> True;  matches via the OR side
+    # The previously-buggy shift-by-default parse instead grouped this as
+    # profession == "doctor" AND (cost > 5000 OR profession == "worker"),
+    # which silently drops Eve (she is not a doctor, so the AND is False
+    # regardless of the OR inside it) even though "profession == worker"
+    # should unconditionally qualify her.
+    df = run_query(
+        f'SELECT name FROM {{csv:{datasets["people"]}}} '
+        f'WHERE profession == "doctor" AND cost > 5000 OR profession == "worker";'
+    )
+    assert set(df["name"]) == {"Alice", "Eve"}
+
+
+def test_or_binds_looser_than_and_either_order(datasets):
+    # Same precedence, operands reversed (OR appears first in the text):
+    # profession == "worker" OR profession == "doctor" AND cost > 5000
+    # must parse identically to the AND-first version above.
+    df = run_query(
+        f'SELECT name FROM {{csv:{datasets["people"]}}} '
+        f'WHERE profession == "worker" OR profession == "doctor" AND cost > 5000;'
+    )
+    assert set(df["name"]) == {"Alice", "Eve"}
+
+
+def test_not_binds_to_single_condition_not_whole_and_chain(datasets):
+    # Correct precedence: (NOT profession == "doctor") AND cost > 5000
+    #   Cara (developer, 6100) and Dan (developer, 5900) match.
+    # The previously-buggy parse instead grouped this as
+    # NOT (profession == "doctor" AND cost > 5000), which wrongly pulls in
+    # Bob (a doctor who fails the cost test) and Eve (not a doctor, so the
+    # inner AND is already False and NOT flips it to True) while still
+    # correctly including Cara and Dan - i.e. it returns a different set
+    # rather than erroring, which is what makes the bug silent.
+    df = run_query(
+        f'SELECT name FROM {{csv:{datasets["people"]}}} '
+        f'WHERE NOT profession == "doctor" AND cost > 5000;'
+    )
+    assert set(df["name"]) == {"Cara", "Dan"}
+
+
+def test_explicit_parens_still_force_their_own_grouping(datasets):
+    # Parentheses already worked correctly before this fix and must keep
+    # working: NOT (profession == "doctor" AND cost > 5000) is a
+    # deliberately different query from the test above, and should match
+    # everyone except Alice (the one doctor who clears the cost bar).
+    df = run_query(
+        f'SELECT name FROM {{csv:{datasets["people"]}}} '
+        f'WHERE NOT (profession == "doctor" AND cost > 5000);'
+    )
+    assert set(df["name"]) == {"Bob", "Cara", "Dan", "Eve"}
+
+
 def test_distinct(datasets):
     df = run_query(f"SELECT DISTINCT profession FROM {{csv:{datasets['people']}}};")
     assert sorted(df["profession"].tolist()) == ["developer", "doctor", "worker"]
