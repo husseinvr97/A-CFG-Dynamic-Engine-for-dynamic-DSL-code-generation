@@ -39,6 +39,34 @@ precedence = (
 )
 
 
+# Tokens (as whole, underscore/hyphen-delimited words) that mark a join
+# column as a geographic coordinate, for deciding whether to auto-apply the
+# small +/-0.0001 degree tolerance intended for GPS-precision mismatches
+# between data sources.
+#
+# This used to be a bare substring check - `"x" in column_name.lower()` -
+# which fires on any column whose name merely *contains* the letter "x" or
+# "y" anywhere, not just real coordinate columns: ordinary numeric columns
+# like "salary", "tax_rate", "year", "index", or "max_score" all contain
+# "x" or "y" as a substring. That silently turned an exact-equality JOIN
+# on any such column into an approximate one - confirmed directly: joining
+# two tables `ON A.salary == B.salary` matched a row where the salaries
+# were 50000.00001 and 50000.00000 (not equal) as if they were, purely
+# because "salary" contains a "y".
+#
+# Splitting the column name into whole underscore/hyphen-delimited tokens
+# and checking for an exact token match avoids this: "coord_x" and "pos_y"
+# still match (their "x"/"y" token is a standalone word), while "salary",
+# "tax_rate", "year", "index", and "max_score" no longer do (none of them
+# contain "x" or "y" as a standalone token).
+_COORDINATE_TOKENS = {"lat", "latitude", "lon", "longitude", "x", "y"}
+
+
+def _is_coordinate_like_column(column_name: str) -> bool:
+    tokens = column_name.lower().replace("-", "_").split("_")
+    return any(token in _COORDINATE_TOKENS for token in tokens)
+
+
 def p_start(p):
     """start : select
     | insert
@@ -159,13 +187,9 @@ def p_select(p):
                 if col_idx == 0:
                     # Auto-detect tolerance for coordinate/spatial columns
                     tolerance_val = "None"
-                    col_lower = left_col.lower()
-                    if any(x in col_lower for x in ["lat", "latitude", "lon", "longitude", "x", "y"]):
+                    if _is_coordinate_like_column(left_col):
                         # Use 0.0001 degree precision (~11 meters at equator)
                         tolerance_val = "0.0001"
-                    elif any(x in col_lower for x in ["time", "timestamp", "date"]):
-                        # For time columns, use no tolerance (should be exact)
-                        tolerance_val = "None"
                     
                     # First join
                     join_code += f"extracted_data = etl.join(\n"
@@ -184,8 +208,7 @@ def p_select(p):
                     right_col_suffixed = f"{right_col}{right_suffix}"
                     
                     # Auto-detect tolerance for coordinate/spatial columns
-                    col_lower = left_col.lower()
-                    if any(x in col_lower for x in ["lat", "latitude", "lon", "longitude", "x", "y"]):
+                    if _is_coordinate_like_column(left_col):
                         # Use 0.0001 degree precision (~11 meters at equator)
                         join_code += f"# Additional join on {left_col} ≈ {right_col} (with tolerance 0.0001)\n"
                         join_code += f"extracted_data = extracted_data[\n"
@@ -207,8 +230,14 @@ def p_select(p):
                 suffix = f"_{jc.get('alias')}" if jc.get('alias') else f"_t{jdx+1}"
                 suffixes_list.append(suffix)
             
+            # Same whole-token matching as _is_coordinate_like_column above,
+            # inlined because this runs inside the *generated* query code at
+            # execution time, not inside the compiler itself: a bare
+            # substring check here (the previous `coord in col.lower()`)
+            # would falsely match ordinary columns like "relation" or
+            # "latency" (both contain "lat") and drop them after a join.
             join_code += f"# Drop duplicate coordinate columns from joined datasets\n"
-            join_code += f"cols_to_drop = [col for col in extracted_data.columns if (any(coord in col.lower() for coord in ['latitude', 'longitude', 'lat', 'lon']) and any(col.endswith(s) for s in {suffixes_list}))]\n"
+            join_code += f"cols_to_drop = [col for col in extracted_data.columns if (set(col.lower().replace('-', '_').split('_')) & {{'latitude', 'longitude', 'lat', 'lon'}}) and any(col.endswith(s) for s in {suffixes_list})]\n"
             join_code += f"extracted_data = extracted_data.drop(columns=cols_to_drop, errors='ignore')\n"
 
     # ---- WHERE, GROUP, ORDER, LIMIT ----
