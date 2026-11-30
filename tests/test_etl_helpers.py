@@ -36,6 +36,7 @@ from app.etl.helpers import (
     get_scaler_aggregate,
     get_unique,
     group_by_columns_names,
+    is_coordinate_like_column,
     is_index,
 )
 
@@ -516,3 +517,30 @@ def test_apply_filtering_and_keeps_rows_with_nan_in_other_columns():
         },
     )
     assert sorted(result["name"].tolist()) == ["Alice", "Bob"]
+
+
+# ---------------------------------------------------------------------------
+# is_coordinate_like_column
+#
+# Shared by the compiler (which decides this at compile time for a query's
+# primary JOIN column) and the runtime join_multi/join_with_or helpers in
+# app.etl.core (which need the same decision for columns only known once a
+# query runs). Matches whole underscore/hyphen-delimited tokens, not a bare
+# substring, so ordinary numeric columns that merely contain "x"/"y"/"lat"
+# don't get mistaken for coordinates.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "column_name",
+    ["x", "y", "lat", "lon", "latitude", "longitude", "pos_x", "pos-y", "station_lat"],
+)
+def test_is_coordinate_like_column_matches_whole_tokens(column_name):
+    assert is_coordinate_like_column(column_name) is True
+
+
+@pytest.mark.parametrize(
+    "column_name",
+    ["salary", "tax_rate", "year", "index", "max_score", "relation", "latency"],
+)
+def test_is_coordinate_like_column_does_not_match_bare_substrings(column_name):
+    assert is_coordinate_like_column(column_name) is False

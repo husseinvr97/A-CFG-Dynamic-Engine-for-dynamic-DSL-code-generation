@@ -7,6 +7,7 @@ from app.compiler.ast_nodes import (
     SortingWay,
 )
 from app.core.errors import ParserError
+from app.etl.helpers import is_coordinate_like_column
 
 
 start = "start"
@@ -39,32 +40,41 @@ precedence = (
 )
 
 
-# Tokens (as whole, underscore/hyphen-delimited words) that mark a join
-# column as a geographic coordinate, for deciding whether to auto-apply the
-# small +/-0.0001 degree tolerance intended for GPS-precision mismatches
-# between data sources.
-#
-# This used to be a bare substring check - `"x" in column_name.lower()` -
-# which fires on any column whose name merely *contains* the letter "x" or
-# "y" anywhere, not just real coordinate columns: ordinary numeric columns
-# like "salary", "tax_rate", "year", "index", or "max_score" all contain
-# "x" or "y" as a substring. That silently turned an exact-equality JOIN
-# on any such column into an approximate one - confirmed directly: joining
-# two tables `ON A.salary == B.salary` matched a row where the salaries
-# were 50000.00001 and 50000.00000 (not equal) as if they were, purely
-# because "salary" contains a "y".
-#
-# Splitting the column name into whole underscore/hyphen-delimited tokens
-# and checking for an exact token match avoids this: "coord_x" and "pos_y"
-# still match (their "x"/"y" token is a standalone word), while "salary",
-# "tax_rate", "year", "index", and "max_score" no longer do (none of them
-# contain "x" or "y" as a standalone token).
-_COORDINATE_TOKENS = {"lat", "latitude", "lon", "longitude", "x", "y"}
+# Coordinate-column detection (used to auto-apply JOIN tolerance) now lives
+# in app.etl.helpers as is_coordinate_like_column, shared with the runtime
+# join_multi/join_with_or helpers in app.etl.core, which need the exact same
+# decision for columns only known once a query actually runs. Kept under its
+# old private name here too, since every call site in this file already uses
+# it and a rename buys nothing.
+_is_coordinate_like_column = is_coordinate_like_column
 
 
-def _is_coordinate_like_column(column_name: str) -> bool:
-    tokens = column_name.lower().replace("-", "_").split("_")
-    return any(token in _COORDINATE_TOKENS for token in tokens)
+def _to_dnf_clauses(cond):
+    """
+    Convert a possibly-nested ON-condition tree (simple {left, right}
+    equality leaves combined with AND/OR) into full disjunctive normal
+    form: a list of AND-clauses, each clause itself a list of the simple
+    {left, right} leaf conditions it combines with AND. The overall
+    condition is the OR, across clauses, of each clause's AND.
+
+    Handles arbitrary nesting, not just a single top-level OR - e.g.
+    "(A OR B) AND (C OR D)" distributes into 4 clauses: [A,C], [A,D],
+    [B,C], [B,D] - via the standard OR-distributes-over-AND identity,
+    applied bottom-up and recursively so it isn't limited to one level.
+    """
+    if isinstance(cond, dict) and "operator" in cond:
+        operator = cond["operator"].upper()
+        left_clauses = _to_dnf_clauses(cond["left"])
+        right_clauses = _to_dnf_clauses(cond["right"])
+        if operator == "OR":
+            return left_clauses + right_clauses
+        # AND: distribute - every left-clause combined with every
+        # right-clause, so a clause from either side that itself came
+        # from a nested OR is paired with each alternative on the other
+        # side rather than just the first.
+        return [lc + rc for lc in left_clauses for rc in right_clauses]
+    # Simple leaf condition: {'left': ..., 'right': ...}.
+    return [[cond]]
 
 
 def p_start(p):
@@ -125,24 +135,14 @@ def p_select(p):
     if main_alias:
         alias_mapping[main_alias] = 'extracted_data'
 
-    def extract_all_conditions(cond):
-        """
-        Recursively extract all simple {left, right} conditions from a
-        possibly-nested ON clause (A.x = B.x AND A.y = B.y ...). Shared by
-        the join codegen loop below and by normalize_column's join-key
-        check, which both need to look at every simple condition inside an
-        AND-combined ON clause, not just a single top-level one.
-        """
-        conditions = []
-        if isinstance(cond, dict):
-            if 'operator' in cond and cond['operator'].upper() == 'AND':
-                # Complex condition with AND - extract from both sides
-                conditions.extend(extract_all_conditions(cond['left']))
-                conditions.extend(extract_all_conditions(cond['right']))
-            elif 'left' in cond and 'right' in cond:
-                # Simple condition
-                conditions.append(cond)
-        return conditions
+    # Nested AND/OR conditions inside an ON clause are both handled via
+    # _to_dnf_clauses (module level, near the top of this file), which
+    # converts the whole tree into a list of AND-clauses or'd together -
+    # a single clause for a plain AND-only (or single-condition) ON, more
+    # than one when the ON clause genuinely uses OR anywhere in it. Both
+    # the join codegen below and normalize_column's join-key check further
+    # down use it, instead of the AND-only flattening this used to do,
+    # so a join key used inside an OR is recognized too.
 
     # ---- JOIN CODE (multiple joins supported) ----
     join_clauses = p[7]  # List of join operations
@@ -169,60 +169,119 @@ def p_select(p):
                 alias_mapping[join_alias] = join_var
 
             # Perform join
-            # Extract ALL column pairs from ON conditions (supports multiple ON columns with AND)
-            all_conditions = extract_all_conditions(on_condition)
-            
-            # Extract column names without alias (A.col → col)
-            join_pairs = []
-            for base_condition in all_conditions:
-                left_col = base_condition['left'].split('.', 1)[-1]
-                right_col = base_condition['right'].split('.', 1)[-1]
-                join_pairs.append((left_col, right_col))
-            
+            # Convert the ON clause (AND/OR of simple column-equality
+            # conditions) into disjunctive normal form: a list of
+            # AND-clauses, each a list of (left_col, right_col) pairs.
+            # A plain ON clause (no OR anywhere) always produces exactly
+            # one clause here - the common case below is unchanged for it.
+            dnf_clauses_cols = []
+            for clause in _to_dnf_clauses(on_condition):
+                pairs = []
+                for base_condition in clause:
+                    left_col = base_condition['left'].split('.', 1)[-1]
+                    right_col = base_condition['right'].split('.', 1)[-1]
+                    pairs.append((left_col, right_col))
+                dnf_clauses_cols.append(pairs)
+
             # Determine suffixes once per join: use alias or dataset index
             right_suffix = f"_{join_alias}" if join_alias else f"_t{idx+1}"
-            
-            # Generate join code for each column pair
-            for col_idx, (left_col, right_col) in enumerate(join_pairs):
-                if col_idx == 0:
-                    # Auto-detect tolerance for coordinate/spatial columns
-                    tolerance_val = "None"
-                    if _is_coordinate_like_column(left_col):
-                        # Use 0.0001 degree precision (~11 meters at equator)
-                        tolerance_val = "0.0001"
-                    
-                    # First join
-                    join_code += f"extracted_data = etl.join(\n"
-                    join_code += f"    extracted_data,\n"
-                    join_code += f"    {join_var},\n"
-                    join_code += f"    '{left_col}',\n"
-                    join_code += f"    '{right_col}',\n"
-                    join_code += f"    how='{join_type}',\n"
-                    join_code += f"    left_suffix='',\n"
-                    join_code += f"    right_suffix='{right_suffix}',\n"
-                    join_code += f"    tolerance={tolerance_val}\n"
-                    join_code += f")\n"
-                else:
-                    # Additional joins on the same tables for remaining columns
-                    # After merge, the right column has the suffix appended
-                    right_col_suffixed = f"{right_col}{right_suffix}"
-                    
-                    # Auto-detect tolerance for coordinate/spatial columns
-                    if _is_coordinate_like_column(left_col):
-                        # Use 0.0001 degree precision (~11 meters at equator)
-                        join_code += f"# Additional join on {left_col} ≈ {right_col} (with tolerance 0.0001)\n"
-                        join_code += f"extracted_data = extracted_data[\n"
-                        join_code += f"    (abs(extracted_data['{left_col}'] - extracted_data['{right_col_suffixed}']) <= 0.0001) |\n"
-                        join_code += f"    (extracted_data['{left_col}'].isna() & extracted_data['{right_col_suffixed}'].isna())\n"
-                        join_code += f"]\n"
+
+            if len(dnf_clauses_cols) == 1:
+                # No genuine OR in this ON clause - keep the original,
+                # unchanged codegen shape (a single etl.join() call for the
+                # first pair, then an inline filter per additional ANDed
+                # pair) rather than routing the common case through the
+                # more general join_with_or helper.
+                join_pairs = dnf_clauses_cols[0]
+                for col_idx, (left_col, right_col) in enumerate(join_pairs):
+                    if col_idx == 0:
+                        # Auto-detect tolerance for coordinate/spatial columns
+                        tolerance_val = "None"
+                        if _is_coordinate_like_column(left_col):
+                            # Use 0.0001 degree precision (~11 meters at equator)
+                            tolerance_val = "0.0001"
+
+                        # First join
+                        join_code += f"extracted_data = etl.join(\n"
+                        join_code += f"    extracted_data,\n"
+                        join_code += f"    {join_var},\n"
+                        join_code += f"    '{left_col}',\n"
+                        join_code += f"    '{right_col}',\n"
+                        join_code += f"    how='{join_type}',\n"
+                        join_code += f"    left_suffix='',\n"
+                        join_code += f"    right_suffix='{right_suffix}',\n"
+                        join_code += f"    tolerance={tolerance_val}\n"
+                        join_code += f")\n"
                     else:
-                        # Exact match for non-coordinate columns
-                        join_code += f"# Additional join on {left_col} = {right_col}\n"
-                        join_code += f"extracted_data = extracted_data[\n"
-                        join_code += f"    (extracted_data['{left_col}'] == extracted_data['{right_col_suffixed}']) |\n"
-                        join_code += f"    (extracted_data['{left_col}'].isna() & extracted_data['{right_col_suffixed}'].isna())\n"
-                        join_code += f"]\n"
-        
+                        # Additional joins on the same tables for remaining
+                        # columns. pandas only appends `right_suffix` to a
+                        # column that actually collides by name with
+                        # something on the other side of the merge - a
+                        # join-key column whose name is unique to this
+                        # table is left unsuffixed. Assuming the suffixed
+                        # form always applied here used to raise a
+                        # KeyError whenever a second-or-later ANDed join
+                        # column's name didn't happen to collide -
+                        # confirmed directly: joining on a second column
+                        # pair named differently on each side ("lkey" on
+                        # the left, "rkey" on the right, so "rkey" never
+                        # collides with anything) crashed with
+                        # "KeyError: 'rkey_<suffix>'" instead of comparing
+                        # the real (unsuffixed) column.
+                        #
+                        # Resolving which name is actually present at
+                        # runtime fixes that - but only checking the
+                        # *suffixed* name first, falling back to bare,
+                        # works correctly: with left_suffix='' (the
+                        # convention used everywhere here), a column whose
+                        # name collides keeps a bare copy on the LEFT side
+                        # regardless of what happens on the right, so "is
+                        # the bare name present" is true either way and
+                        # can't distinguish a real collision from none;
+                        # "is the suffixed name present" can, since pandas
+                        # only ever produces that name from an actual
+                        # collision-driven rename - confirmed directly: a
+                        # second join column genuinely sharing its name on
+                        # both sides ("humidity" present verbatim in both
+                        # tables) silently compared the left side's value
+                        # to itself (always true, filtering nothing) when
+                        # checked bare-first instead of comparing it to
+                        # the right side's real value.
+                        right_ref = (
+                            f"(extracted_data['{right_col}{right_suffix}'] "
+                            f"if '{right_col}{right_suffix}' in extracted_data.columns "
+                            f"else extracted_data['{right_col}'])"
+                        )
+
+                        # Auto-detect tolerance for coordinate/spatial columns
+                        if _is_coordinate_like_column(left_col):
+                            # Use 0.0001 degree precision (~11 meters at equator)
+                            join_code += f"# Additional join on {left_col} ≈ {right_col} (with tolerance 0.0001)\n"
+                            join_code += f"extracted_data = extracted_data[\n"
+                            join_code += f"    (abs(extracted_data['{left_col}'] - {right_ref}) <= 0.0001) |\n"
+                            join_code += f"    (extracted_data['{left_col}'].isna() & {right_ref}.isna())\n"
+                            join_code += f"]\n"
+                        else:
+                            # Exact match for non-coordinate columns
+                            join_code += f"# Additional join on {left_col} = {right_col}\n"
+                            join_code += f"extracted_data = extracted_data[\n"
+                            join_code += f"    (extracted_data['{left_col}'] == {right_ref}) |\n"
+                            join_code += f"    (extracted_data['{left_col}'].isna() & {right_ref}.isna())\n"
+                            join_code += f"]\n"
+            else:
+                # Genuine OR somewhere in the ON clause: run each DNF
+                # clause as its own join and union + dedupe the results,
+                # with correct LEFT/RIGHT/FULL unmatched-row handling
+                # (see app.etl.core.join_with_or).
+                join_code += f"extracted_data = etl.join_with_or(\n"
+                join_code += f"    extracted_data,\n"
+                join_code += f"    {join_var},\n"
+                join_code += f"    {dnf_clauses_cols!r},\n"
+                join_code += f"    how='{join_type}',\n"
+                join_code += f"    left_suffix='',\n"
+                join_code += f"    right_suffix='{right_suffix}',\n"
+                join_code += f")\n"
+
         # After all joins, drop duplicate coordinate columns (keep only the unsuffixed ones from main dataset)
         if join_clauses:
             suffixes_list = []
@@ -285,16 +344,22 @@ def p_select(p):
         if isinstance(col, str) and "." in col:
             alias, name = col.split(".", 1)
 
-            # If this column is a join key, pandas always leaves it
-            # unsuffixed. An ON clause may combine several conditions with
-            # AND (ON A.x = B.x AND A.y = B.y), so every simple condition
-            # inside it has to be checked, not just a single top-level
-            # {left, right} pair.
+            # If this column is the actual pandas merge key for some join,
+            # pandas always leaves it unsuffixed - that is only true of
+            # the *first* pair of an ON clause's DNF form (what the join
+            # codegen above actually passes as left_on/right_on to
+            # etl.join/etl.join_multi for that clause); a second-or-later
+            # ANDed pair is just an ordinary post-merge filter column and
+            # is suffixed-or-not by genuine name collision like any other
+            # column, so it must fall through to the normal
+            # __RESOLVE_COL__ runtime check below rather than being
+            # assumed unsuffixed too.
             for jc in (join_clauses or []):
-                for simple_condition in extract_all_conditions(jc['on']):
-                    if simple_condition['left'].endswith("." + name) or \
-                       simple_condition['right'].endswith("." + name):
-                        return name  # join key → no suffix, known for certain
+                for clause in _to_dnf_clauses(jc['on']):
+                    primary_condition = clause[0]
+                    if primary_condition['left'].endswith("." + name) or \
+                       primary_condition['right'].endswith("." + name):
+                        return name  # genuine merge key → no suffix, known for certain
 
             suffix = alias_suffix.get(alias, "")
             if not suffix:
