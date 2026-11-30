@@ -5,6 +5,39 @@ from typing import Any, Generic, Tuple, TypeVar
 from app.compiler.ast_nodes import *
 
 
+# Tokens (as whole, underscore/hyphen-delimited words) that mark a join
+# column as a geographic coordinate, for deciding whether to auto-apply the
+# small +/-0.0001 degree tolerance intended for GPS-precision mismatches
+# between data sources.
+#
+# Shared by the compiler (app.compiler.yacc, which decides this at compile
+# time for a query's primary JOIN column) and the runtime multi-column/
+# OR-join helpers below (join_multi / join_with_or, which need the same
+# decision for columns that are only known once a query actually runs).
+#
+# This used to be a bare substring check - `"x" in column_name.lower()` -
+# which fires on any column whose name merely *contains* the letter "x" or
+# "y" anywhere, not just real coordinate columns: ordinary numeric columns
+# like "salary", "tax_rate", "year", "index", or "max_score" all contain
+# "x" or "y" as a substring. That silently turned an exact-equality JOIN
+# on any such column into an approximate one - confirmed directly: joining
+# two tables `ON A.salary == B.salary` matched a row where the salaries
+# were 50000.00001 and 50000.00000 (not equal) as if they were, purely
+# because "salary" contains a "y".
+#
+# Splitting the column name into whole underscore/hyphen-delimited tokens
+# and checking for an exact token match avoids this: "coord_x" and "pos_y"
+# still match (their "x"/"y" token is a standalone word), while "salary",
+# "tax_rate", "year", "index", and "max_score" no longer do (none of them
+# contain "x" or "y" as a standalone token).
+_COORDINATE_TOKENS = {"lat", "latitude", "lon", "longitude", "x", "y"}
+
+
+def is_coordinate_like_column(column_name: str) -> bool:
+    tokens = column_name.lower().replace("-", "_").split("_")
+    return any(token in _COORDINATE_TOKENS for token in tokens)
+
+
 def column_index_to_column_name(
     data: pd.DataFrame, parameter: ColumnIndexNode
 ) -> ColumnNameNode:

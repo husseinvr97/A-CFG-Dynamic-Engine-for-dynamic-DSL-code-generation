@@ -16,6 +16,7 @@ from app.etl.helpers import (
     get_unique,
     group_by_columns_names,
     apply_order_by_without_groupby,
+    is_coordinate_like_column,
 )
 
 
@@ -278,6 +279,254 @@ def join(
 
     return result
 
+
+
+def _resolve_join_column(df: pd.DataFrame, bare_name: str, suffix: str) -> str:
+    """
+    Pick whichever of a join column's two possible post-merge names
+    actually holds the *right*-side data on `df`. pandas' merge() only
+    appends `suffix` to a column that genuinely collides by name with
+    something on the other side of the merge - a column whose name
+    happens not to collide keeps its bare name instead. Assuming the
+    suffixed form always applies (as the join codegen used to, for the
+    second-and-later column of a multi-column AND-joined ON clause)
+    raises a KeyError whenever that assumption is wrong.
+
+    Checking the *suffixed* name first (falling back to bare only if it
+    isn't present), rather than the other way around, matters when
+    left_suffix='' (the convention every caller here uses for the main
+    table): if this column's name also happens to exist on the left side
+    - which is exactly what a genuine collision looks like - the left
+    side's own copy keeps the bare name regardless of whether the right
+    side's copy collided too, so "is the bare name present" is true
+    either way and can't tell the two cases apart. "Is the suffixed name
+    present" can: pandas only ever produces that name as the product of
+    an actual collision-driven rename, so finding it is reliable proof
+    this is the right side's (renamed) copy; not finding it means there
+    was no collision for this column; checking bare first silently read
+    the LEFT side's value instead of the right's whenever both existed.
+    """
+    suffixed_name = f"{bare_name}{suffix}"
+    return suffixed_name if suffixed_name in df.columns else bare_name
+
+
+def join_multi(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    column_pairs: list,
+    how: str = "inner",
+    left_suffix: str = "",
+    right_suffix: str = "_right",
+) -> pd.DataFrame:
+    """
+    Join df1/df2 on several column pairs combined with AND (column_pairs is
+    a list of (left_col, right_col) tuples, all of which must hold for a
+    row to match).
+
+    The first pair is joined via join() above (so it gets that function's
+    coordinate-tolerance auto-matching and its empty-input handling); each
+    further pair is applied as an equality filter on top of that result -
+    or, for a coordinate-like left column, a +/-0.0001 tolerance filter -
+    resolving which post-merge name actually holds that column via
+    _resolve_join_column() instead of assuming it was suffixed.
+    """
+    if not column_pairs:
+        raise ValueError(
+            "column_pairs must contain at least one (left_col, right_col) pair"
+        )
+
+    left_col0, right_col0 = column_pairs[0]
+    tolerance = 0.0001 if is_coordinate_like_column(left_col0) else None
+    result = join(
+        df1,
+        df2,
+        left_col0,
+        right_col0,
+        how=how,
+        left_suffix=left_suffix,
+        right_suffix=right_suffix,
+        tolerance=tolerance,
+    )
+
+    for left_col, right_col in column_pairs[1:]:
+        if result.empty and len(result.columns) == 0:
+            # join() above returned its degenerate "both sides empty"
+            # pd.DataFrame() - there is no column to filter on, and no rows
+            # to filter anyway, so there is nothing further to apply.
+            break
+        if left_col not in result.columns:
+            raise KeyError(
+                f"Column '{left_col}' not found after join. "
+                f"Available: {list(result.columns)}"
+            )
+        right_col_actual = _resolve_join_column(result, right_col, right_suffix)
+        if right_col_actual not in result.columns:
+            raise KeyError(
+                f"Column '{right_col}' not found after join. "
+                f"Available: {list(result.columns)}"
+            )
+        if is_coordinate_like_column(left_col):
+            mask = (result[left_col] - result[right_col_actual]).abs() <= 0.0001
+        else:
+            mask = result[left_col] == result[right_col_actual]
+        mask = mask | (result[left_col].isna() & result[right_col_actual].isna())
+        result = result[mask]
+
+    return result
+
+
+def join_with_or(
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    dnf_clauses: list,
+    how: str = "inner",
+    left_suffix: str = "",
+    right_suffix: str = "_right",
+) -> pd.DataFrame:
+    """
+    Join df1/df2 on an ON-condition that combines column-equality tests
+    with OR, given in disjunctive normal form: dnf_clauses is a list of
+    "AND-clauses", each itself a list of (left_col, right_col) pairs. The
+    overall match condition is the OR, across clauses, of the AND, within
+    each clause, of that clause's equality (or coordinate-tolerance) test -
+    i.e. a row matches if it satisfies *every* pair in *any one* clause.
+
+    A single clause is equivalent to join_multi() for how='inner'; this
+    function's own job is handling how='left'/'right'/'outer' correctly
+    when there is more than one clause: a row is only "unmatched" (and so
+    only gets a NaN-filled row added) if it fails to match under every
+    clause, not just the first one tried, and a row that matches under
+    several clauses is never duplicated in the result.
+
+    This mirrors how join()/join_multi() are called elsewhere in the
+    generated code: left_suffix is expected to be '' (the main table in a
+    query is never itself suffixed), and this function's own
+    outer-completion step only reconstructs the correct post-merge column
+    names under that convention.
+    """
+    valid_join_types = ["inner", "left", "right", "outer"]
+    if how not in valid_join_types:
+        raise ValueError(f"Invalid join type '{how}'. Must be one of {valid_join_types}")
+    if df1 is None or df2 is None:
+        raise ValueError("Input DataFrames must not be None")
+    if not dnf_clauses or not all(dnf_clauses):
+        raise ValueError("dnf_clauses must contain at least one non-empty AND-clause")
+
+    # Tag each row with its own identity before any merging happens, so
+    # that rows can be matched back up (to dedupe matches found via more
+    # than one clause, and to find rows no clause matched) regardless of
+    # what the actual join columns contain - including duplicate data
+    # values, which would make matching by column value instead of row
+    # identity unreliable.
+    left_id_col = "__join_or_left_row_id__"
+    while left_id_col in df1.columns or left_id_col in df2.columns:
+        left_id_col += "_"
+    right_id_col = "__join_or_right_row_id__"
+    while right_id_col in df1.columns or right_id_col in df2.columns:
+        right_id_col += "_"
+
+    df1_tagged = df1.copy()
+    df1_tagged[left_id_col] = range(len(df1_tagged))
+    df2_tagged = df2.copy()
+    df2_tagged[right_id_col] = range(len(df2_tagged))
+
+    matched_parts = []
+    for clause in dnf_clauses:
+        part = join_multi(
+            df1_tagged,
+            df2_tagged,
+            clause,
+            how="inner",
+            left_suffix=left_suffix,
+            right_suffix=right_suffix,
+        )
+        if not part.empty:
+            matched_parts.append(part)
+
+    if matched_parts:
+        matched = pd.concat(matched_parts, ignore_index=True)
+        matched = matched.drop_duplicates(
+            subset=[left_id_col, right_id_col]
+        ).reset_index(drop=True)
+    else:
+        # No clause matched any row. Get the correctly-shaped (suffixed)
+        # empty frame by running a real join_multi on the actual data and
+        # keeping only its column shape, not whichever rows happen to
+        # match under plain how='inner' - this stays correct even when
+        # df1/df2 are themselves empty, since join()'s own empty-input
+        # handling decides the shape in that case, same as everywhere else.
+        shaped = join_multi(
+            df1_tagged,
+            df2_tagged,
+            dnf_clauses[0],
+            how="inner",
+            left_suffix=left_suffix,
+            right_suffix=right_suffix,
+        )
+        matched = shaped.iloc[0:0].copy()
+
+    extra_parts = [matched]
+
+    if how in ("left", "outer"):
+        matched_left_ids = set(matched[left_id_col]) if left_id_col in matched.columns else set()
+        unmatched_left = df1_tagged[~df1_tagged[left_id_col].isin(matched_left_ids)]
+        if not unmatched_left.empty:
+            # Rename any column that genuinely collided during the real
+            # joins (and so was suffixed in `matched`) to match - a column
+            # that didn't collide keeps its bare name, which already
+            # matches `matched`'s, so pandas' own concat alignment fills
+            # every right-side column with NaN for these rows correctly.
+            # Checking the suffixed name first (not bare-first) matters
+            # for the same reason _resolve_join_column does: with
+            # left_suffix='' a colliding column keeps a bare copy on the
+            # left side regardless of what happened to the right side's
+            # copy, so "is the bare name present in matched" can't tell a
+            # genuine collision (where this column's real counterpart is
+            # the *suffixed* one) from no collision at all.
+            rename_map = {}
+            for col in df1_tagged.columns:
+                if col == left_id_col:
+                    continue
+                suffixed = f"{col}{left_suffix}"
+                if suffixed in matched.columns:
+                    rename_map[col] = suffixed
+                # else: bare name already matches (or this column
+                # vanished, an acceptable degenerate fallback) - no rename.
+            if rename_map:
+                unmatched_left = unmatched_left.rename(columns=rename_map)
+            extra_parts.append(unmatched_left)
+
+    if how in ("right", "outer"):
+        matched_right_ids = set(matched[right_id_col]) if right_id_col in matched.columns else set()
+        unmatched_right = df2_tagged[~df2_tagged[right_id_col].isin(matched_right_ids)]
+        if not unmatched_right.empty:
+            # Suffixed-first for the same reason as the left-side block
+            # above (and _resolve_join_column): a column that collided
+            # keeps a bare copy on the LEFT side in `matched` regardless
+            # of the right side's own fate, so checking "is the bare name
+            # already in matched" first can't distinguish "this right
+            # column collided and is now named with the suffix" from "it
+            # didn't collide at all" - it would silently line this
+            # right-side column up against the left side's unrelated
+            # same-named column instead of its own (suffixed) one.
+            rename_map = {}
+            for col in df2_tagged.columns:
+                if col == right_id_col:
+                    continue
+                suffixed = f"{col}{right_suffix}"
+                if suffixed in matched.columns:
+                    rename_map[col] = suffixed
+                # else: bare name already matches (or this column
+                # vanished, an acceptable degenerate fallback) - no rename.
+            if rename_map:
+                unmatched_right = unmatched_right.rename(columns=rename_map)
+            extra_parts.append(unmatched_right)
+
+    result = (
+        pd.concat(extra_parts, ignore_index=True) if len(extra_parts) > 1 else matched
+    )
+    result = result.drop(columns=[left_id_col, right_id_col], errors="ignore")
+    return result
 
 
 def load(data: pd.DataFrame, source_type: str, data_destination: str) -> None:

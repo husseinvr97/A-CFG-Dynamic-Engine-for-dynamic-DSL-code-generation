@@ -1,7 +1,9 @@
 """
-Unit tests for app/etl/core.py: extract/load (via the CSV data source) and
+Unit tests for app/etl/core.py: extract/load (via the CSV data source),
 join (all how= variants, tolerance=, and the error/edge cases: invalid
-`how`, missing columns, empty DataFrames).
+`how`, missing columns, empty DataFrames), and join_multi/join_with_or
+(the multi-column-per-clause and OR-combined join helpers the compiler's
+JOIN...ON codegen calls into).
 
 These are one layer below the compiler: no query string is parsed here,
 just the ETL functions called directly with small DataFrames.
@@ -14,7 +16,7 @@ import csv
 import pandas as pd
 import pytest
 
-from app.etl.core import extract, join, load
+from app.etl.core import extract, join, join_multi, join_with_or, load
 
 
 def _write_csv(path, header, rows):
@@ -189,3 +191,128 @@ def test_join_tolerance_respects_tight_bound():
     # ...but outside a tight one.
     tight = join(left, right, "lat", "lat", how="inner", tolerance=0.00001)
     assert tight.empty
+
+
+# ---------------------------------------------------------------------------
+# join_multi: several AND-combined column pairs in one join
+# ---------------------------------------------------------------------------
+
+def test_join_multi_single_pair_matches_plain_join():
+    left = pd.DataFrame({"key": [1, 2, 3], "value": ["a", "b", "c"]})
+    right = pd.DataFrame({"key": [1, 2, 4], "score": [10, 20, 40]})
+    result = join_multi(left, right, [("key", "key")], how="inner")
+    assert sorted(result["value"].tolist()) == ["a", "b"]
+
+
+def test_join_multi_second_pair_filters_down_to_rows_matching_both():
+    left = pd.DataFrame({"id": [1, 1, 2], "lkey": ["x", "y", "z"], "value": ["a", "b", "c"]})
+    right = pd.DataFrame({"id": [1, 1, 2], "rkey": ["x", "nope", "z"], "score": [10, 20, 30]})
+    result = join_multi(left, right, [("id", "id"), ("lkey", "rkey")], how="inner", right_suffix="_r")
+    # Only id=1/lkey="x" (vs rkey="x") and id=2/lkey="z" (vs rkey="z") satisfy both pairs.
+    assert sorted(result["value"].tolist()) == ["a", "c"]
+
+
+def test_join_multi_second_pair_non_colliding_name_does_not_raise_keyerror():
+    # Regression test for the bug this fix addresses: "rkey" never
+    # collides with any column on the left side, so pandas keeps it
+    # unsuffixed after the first merge - join_multi must resolve that
+    # correctly instead of assuming it was renamed to "rkey_r".
+    left = pd.DataFrame({"id": [1, 2], "lkey": ["x", "y"], "value": ["a", "b"]})
+    right = pd.DataFrame({"id": [1, 2], "rkey": ["x", "nope"], "score": [10, 20]})
+    result = join_multi(left, right, [("id", "id"), ("lkey", "rkey")], how="inner", right_suffix="_r")
+    assert result["value"].tolist() == ["a"]
+
+
+def test_join_multi_coordinate_like_secondary_pair_uses_tolerance():
+    left = pd.DataFrame({"id": [1, 2], "lat": [10.0, 20.0], "value": ["a", "b"]})
+    right = pd.DataFrame({"id": [1, 2], "lat": [10.00005, 25.0], "score": [10, 20]})
+    result = join_multi(left, right, [("id", "id"), ("lat", "lat")], how="inner", right_suffix="_r")
+    # id=1's lat values are within the 0.0001 coordinate tolerance; id=2's are not.
+    assert result["value"].tolist() == ["a"]
+
+
+def test_join_multi_empty_column_pairs_raises_value_error():
+    left = pd.DataFrame({"key": [1]})
+    right = pd.DataFrame({"key": [1]})
+    with pytest.raises(ValueError):
+        join_multi(left, right, [], how="inner")
+
+
+# ---------------------------------------------------------------------------
+# join_with_or: OR-combined ON clauses, given as DNF clause lists
+# ---------------------------------------------------------------------------
+
+def test_join_with_or_single_clause_matches_plain_join():
+    left = pd.DataFrame({"key": [1, 2, 3], "value": ["a", "b", "c"]})
+    right = pd.DataFrame({"key": [1, 2, 4], "score": [10, 20, 40]})
+    result = join_with_or(left, right, [[("key", "key")]], how="inner", right_suffix="_r")
+    assert sorted(result["value"].tolist()) == ["a", "b"]
+
+
+def test_join_with_or_unions_and_dedupes_rows_matching_several_clauses():
+    left = pd.DataFrame({"id": [1, 2, 3], "code": ["C1", "C2", "C3"], "value": ["a", "b", "c"]})
+    right = pd.DataFrame({"id": [1, 99, 3], "code": ["ZZ", "C2", "C3"], "score": [10, 20, 30]})
+    # a matches only via id, b matches only via code, c matches via BOTH -
+    # c must appear exactly once in the result, not twice.
+    result = join_with_or(
+        left, right, [[("id", "id")], [("code", "code")]], how="inner", right_suffix="_r"
+    )
+    assert sorted(result["value"].tolist()) == ["a", "b", "c"]
+    assert len(result) == 3
+
+
+def test_join_with_or_left_keeps_unmatched_left_row_as_nan():
+    left = pd.DataFrame({"id": [1, 4], "code": ["C1", "NOPE"], "value": ["a", "nobody"]})
+    right = pd.DataFrame({"id": [1, 99], "code": ["ZZ", "QQ"], "score": [10, 20]})
+    result = join_with_or(
+        left, right, [[("id", "id")], [("code", "code")]], how="left", right_suffix="_r"
+    )
+    assert len(result) == 2
+    assert result.loc[result["value"] == "nobody", "score"].isna().all()
+    assert result.loc[result["value"] == "a", "score"].iloc[0] == 10
+
+
+def test_join_with_or_right_keeps_unmatched_right_row_as_nan():
+    left = pd.DataFrame({"id": [1], "code": ["C1"], "value": ["a"]})
+    right = pd.DataFrame({"id": [1, 777], "code": ["ZZ", "NOPE"], "score": [10, 99]})
+    result = join_with_or(
+        left, right, [[("id", "id")], [("code", "code")]], how="right", right_suffix="_r"
+    )
+    assert len(result) == 2
+    assert result.loc[result["score"] == 99, "value"].isna().all()
+
+
+def test_join_with_or_outer_keeps_unmatched_rows_from_both_sides():
+    left = pd.DataFrame({"id": [1, 55], "code": ["C1", "NADA"], "value": ["a", "orphan"]})
+    right = pd.DataFrame({"id": [1, 777], "code": ["ZZ", "NOPE"], "score": [10, 99]})
+    result = join_with_or(
+        left, right, [[("id", "id")], [("code", "code")]], how="outer", right_suffix="_r"
+    )
+    assert len(result) == 3
+    assert result.loc[result["value"] == "orphan", "score"].isna().all()
+    assert result.loc[result["score"] == 99, "value"].isna().all()
+
+
+def test_join_with_or_no_match_returns_empty_with_correct_columns():
+    left = pd.DataFrame({"id": [1], "code": ["C1"], "value": ["a"]})
+    right = pd.DataFrame({"id": [100], "code": ["ZZZ"], "score": [1]})
+    result = join_with_or(
+        left, right, [[("id", "id")], [("code", "code")]], how="inner", right_suffix="_r"
+    )
+    assert result.empty
+    assert "value" in result.columns
+    assert "score" in result.columns
+
+
+def test_join_with_or_invalid_how_raises_value_error():
+    left = pd.DataFrame({"id": [1]})
+    right = pd.DataFrame({"id": [1]})
+    with pytest.raises(ValueError, match="Invalid join type"):
+        join_with_or(left, right, [[("id", "id")]], how="sideways")
+
+
+def test_join_with_or_empty_dnf_clauses_raises_value_error():
+    left = pd.DataFrame({"id": [1]})
+    right = pd.DataFrame({"id": [1]})
+    with pytest.raises(ValueError):
+        join_with_or(left, right, [], how="inner")

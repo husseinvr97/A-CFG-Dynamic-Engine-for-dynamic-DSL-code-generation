@@ -227,7 +227,8 @@ def test_colnumber_column_through_join(datasets):
 def test_join_on_multiple_columns_with_and(datasets):
     # Join on name AND an exact (non-coordinate) secondary key. Re-using
     # "name" twice is contrived, but it exercises the AND-condition codegen
-    # path (extract_all_conditions) rather than the single-condition path.
+    # path (_to_dnf_clauses producing a single clause with two pairs)
+    # rather than the single-condition path.
     df = run_query(
         f"SELECT A.name, B.temperature "
         f"FROM {{csv:{datasets['weather']}}} AS A "
@@ -348,3 +349,257 @@ def test_coordinate_column_as_whole_token_still_gets_tolerance(tmp_path):
         f"JOIN {{csv:{right_path}}} AS B ON A.pos_x = B.pos_x;"
     )
     assert len(df) == 1
+
+
+# ---------------------------------------------------------------------------
+# JOIN ON with OR
+#
+# ON clauses used to only support AND-combined conditions; writing OR
+# anywhere in one crashed with a raw internal traceback, because the old
+# condition-flattening helper treated an OR node (a dict that, like a
+# simple leaf condition, also happens to have 'left'/'right' keys) as if
+# it were itself a leaf condition. Real OR-join support replaces that:
+# the ON clause is converted to disjunctive normal form - a list of
+# AND-clauses or'd together (_to_dnf_clauses in yacc.py) - each clause is
+# run as its own join, and the results are unioned and deduped by original
+# row identity (etl.join_with_or in core.py), with correct LEFT/RIGHT/FULL
+# unmatched-row handling across all clauses at once.
+# ---------------------------------------------------------------------------
+
+
+def test_join_on_simple_or_inner_unions_and_dedupes(tmp_path):
+    import csv as csv_module
+
+    a_path = str(tmp_path / "or_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "name"])
+        w.writerow([1, "C1", "Alice"])  # matches only via id
+        w.writerow([2, "C2", "Bob"])  # matches only via code
+        w.writerow([3, "C3", "Cara"])  # matches via BOTH id and code - must not be duplicated
+
+    b_path = str(tmp_path / "or_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "info"])
+        w.writerow([1, "ZZ", "info1"])
+        w.writerow([99, "C2", "info2"])
+        w.writerow([3, "C3", "info3"])
+
+    df = run_query(
+        f"SELECT A.name, B.info "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"JOIN {{csv:{b_path}}} AS B ON A.id == B.id OR A.code == B.code;"
+    )
+    assert len(df) == 3
+    assert set(df["name"]) == {"Alice", "Bob", "Cara"}
+
+
+def test_join_on_or_left_join_keeps_unmatched_row_as_nan(tmp_path):
+    import csv as csv_module
+
+    a_path = str(tmp_path / "or_left_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "name"])
+        w.writerow([1, "C1", "Alice"])
+        w.writerow([4, "NOPE", "Nobody"])  # matches neither id nor code on B
+
+    b_path = str(tmp_path / "or_left_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "info"])
+        w.writerow([1, "ZZ", "info1"])
+        w.writerow([99, "QQ", "info2"])
+
+    df = run_query(
+        f"SELECT A.name, B.info "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"LEFT JOIN {{csv:{b_path}}} AS B ON A.id == B.id OR A.code == B.code;"
+    )
+    assert len(df) == 2
+    assert df.loc[df["name"] == "Nobody", "info"].isna().all()
+    assert df.loc[df["name"] == "Alice", "info"].iloc[0] == "info1"
+
+
+def test_join_on_or_right_join_keeps_unmatched_row_as_nan(tmp_path):
+    import csv as csv_module
+
+    a_path = str(tmp_path / "or_right_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "name"])
+        w.writerow([1, "C1", "Alice"])
+
+    b_path = str(tmp_path / "or_right_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "info"])
+        w.writerow([1, "ZZ", "info1"])
+        w.writerow([777, "NOPE", "orphan_info"])  # matches neither id nor code on A
+
+    df = run_query(
+        f"SELECT A.name, B.info "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"RIGHT JOIN {{csv:{b_path}}} AS B ON A.id == B.id OR A.code == B.code;"
+    )
+    assert len(df) == 2
+    assert df.loc[df["info"] == "orphan_info", "name"].isna().all()
+
+
+def test_join_on_or_full_join_keeps_unmatched_rows_from_both_sides(tmp_path):
+    import csv as csv_module
+
+    a_path = str(tmp_path / "or_full_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "name"])
+        w.writerow([1, "C1", "Alice"])
+        w.writerow([55, "NADA", "Orphan"])
+
+    b_path = str(tmp_path / "or_full_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "info"])
+        w.writerow([1, "ZZ", "info1"])
+        w.writerow([777, "NOPE", "orphan_info"])
+
+    df = run_query(
+        f"SELECT A.name, B.info "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"FULL JOIN {{csv:{b_path}}} AS B ON A.id == B.id OR A.code == B.code;"
+    )
+    assert len(df) == 3
+    assert "Orphan" in set(df["name"].dropna())
+    assert "orphan_info" in set(df["info"].dropna())
+    assert df.loc[df["name"] == "Orphan", "info"].isna().all()
+    assert df.loc[df["info"] == "orphan_info", "name"].isna().all()
+
+
+def test_join_on_mixed_or_and_without_parens_follows_and_or_precedence(tmp_path):
+    # The ON grammar has no parenthesis production, so plain AND/OR
+    # precedence (AND binds tighter, same precedence table WHERE uses -
+    # see yacc.py) decides how a mixed clause without parens groups:
+    # "A OR B AND C" means "A OR (B AND C)", not "(A OR B) AND C".
+    import csv as csv_module
+
+    a_path = str(tmp_path / "mix_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["a", "b", "c", "tag"])
+        w.writerow([1, 10, 100, "row1"])  # matches via a alone
+        w.writerow([999, 20, 200, "row2"])  # matches via b AND c together
+        w.writerow([999, 20, 999, "nomatch"])  # b matches but c doesn't, and a doesn't either
+
+    b_path = str(tmp_path / "mix_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["a", "b", "c"])
+        w.writerow([1, 9999, 9999])
+        w.writerow([9999, 20, 200])
+
+    df = run_query(
+        f"SELECT A.tag "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"JOIN {{csv:{b_path}}} AS B ON A.a == B.a OR A.b == B.b AND A.c == B.c;"
+    )
+    assert set(df["tag"]) == {"row1", "row2"}
+    assert len(df) == 2
+
+
+def test_join_on_or_with_no_match_returns_empty_frame_with_correct_columns(tmp_path):
+    import csv as csv_module
+
+    a_path = str(tmp_path / "noor_a.csv")
+    with open(a_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "name"])
+        w.writerow([1, "X", "Alice"])
+
+    b_path = str(tmp_path / "noor_b.csv")
+    with open(b_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "code", "info"])
+        w.writerow([100, "ZZZ", "i1"])
+
+    df = run_query(
+        f"SELECT A.name, B.info "
+        f"FROM {{csv:{a_path}}} AS A "
+        f"JOIN {{csv:{b_path}}} AS B ON A.id == B.id OR A.code == B.code;"
+    )
+    assert len(df) == 0
+    assert list(df.columns) == ["name", "info"]
+
+
+# ---------------------------------------------------------------------------
+# Multi-column AND join: suffix-resolution fix
+#
+# Regression tests for a bug found while implementing the OR-join support
+# above: the codegen for a second-or-later ANDed join column used to
+# assume it always ended up suffixed after the first column's merge
+# (right_col_suffixed = f"{right_col}{right_suffix}"), but pandas only
+# suffixes a column that genuinely collides by name with something on the
+# other side of the merge - a secondary join key whose name is unique to
+# its own table crashed with a raw KeyError instead of comparing the real
+# (unsuffixed) column.
+# ---------------------------------------------------------------------------
+
+
+def test_join_on_multiple_columns_with_and_non_colliding_secondary_key(tmp_path):
+    import csv as csv_module
+
+    left_path = str(tmp_path / "and_left.csv")
+    with open(left_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "lkey", "val_left"])
+        w.writerow([1, "x", 100])
+        w.writerow([2, "y", 200])  # id matches but lkey/rkey don't - AND fails
+        w.writerow([3, "z", 300])
+
+    right_path = str(tmp_path / "and_right.csv")
+    with open(right_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["id", "rkey", "val_right"])
+        w.writerow([1, "x", 1000])
+        w.writerow([2, "nope", 2000])
+        w.writerow([3, "z", 3000])
+
+    df = run_query(
+        f"SELECT A.id, A.val_left, B.val_right "
+        f"FROM {{csv:{left_path}}} AS A "
+        f"JOIN {{csv:{right_path}}} AS B ON A.id == B.id AND A.lkey == B.rkey;"
+    )
+    assert len(df) == 2
+    assert set(df["id"]) == {1, 3}
+
+
+def test_selecting_secondary_and_join_column_resolves_correctly(tmp_path):
+    # The secondary join column itself (B.rkey here) must still be
+    # selectable: normalize_column's "this is a certain, unsuffixed join
+    # key" exemption now only applies to each ON clause's *primary* pair
+    # (the actual pandas merge key) - a secondary ANDed column falls
+    # through to the ordinary runtime __RESOLVE_COL__ check like any other
+    # column, rather than being wrongly assumed unsuffixed too.
+    import csv as csv_module
+
+    left_path = str(tmp_path / "sel_left.csv")
+    with open(left_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["station", "lkey"])
+        w.writerow(["S1", "k1"])
+        w.writerow(["S2", "k2"])
+
+    right_path = str(tmp_path / "sel_right.csv")
+    with open(right_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_module.writer(f)
+        w.writerow(["station", "rkey"])
+        w.writerow(["S1", "k1"])
+        w.writerow(["S2", "k2"])
+
+    df = run_query(
+        f"SELECT A.station, B.rkey "
+        f"FROM {{csv:{left_path}}} AS A "
+        f"JOIN {{csv:{right_path}}} AS B ON A.station == B.station AND A.lkey == B.rkey;"
+    )
+    assert len(df) == 2
+    assert set(df["rkey"]) == {"k1", "k2"}
