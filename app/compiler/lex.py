@@ -2,6 +2,39 @@ from ply.lex import TOKEN
 
 from app.core.errors import LexerError
 
+# region Equality operator: accept either spelling, normalize to one value
+#
+# This token's regex accepts both "==" and "=" (SQL's own equality
+# operator is a bare "="), but it used to be a plain string rule
+# (t_EQUAL = r"==|="), which leaves t.value as whatever text was actually
+# matched - "==" or "=" verbatim. p_logical (yacc.py) passes that raw
+# value straight through as a WHERE condition's operator (its "type"),
+# and apply_filtering (app/etl/helpers.py) only has a branch for "==" -
+# there is no "=" branch - so a condition written with a bare "=" doesn't
+# match any of apply_filtering's if/elif checks and falls through to
+# returning the data completely unfiltered. Confirmed directly:
+# "WHERE age = 30" parsed and ran without error but returned every row,
+# as if there were no WHERE clause at all, while the equivalent
+# "WHERE age == 30" filtered correctly.
+#
+# A function rule (unlike a plain string rule) lets this normalize
+# t.value to the one spelling apply_filtering actually recognizes,
+# whichever text matched - fixing every consumer of this token's value at
+# its single source instead of only the one call site that happened to
+# be found first. This is safe to move ahead of the plain string rules
+# below: PLY tries every function rule, in file-definition order, before
+# any string rule, but "=" doesn't overlap with any other token's pattern
+# here (none of PLUS/MINUS/TIMES/DIVIDE/PERCENT/parens/NOTEQUAL/
+# BIGGER(_EQUAL)/SMALLER(_EQUAL) can start with "="), so this rule can
+# only ever match text no other rule would have claimed anyway.
+@TOKEN(r"==|=")
+def t_EQUAL(t):
+    t.value = "=="
+    return t
+
+
+# endregion
+
 
 # To handle reserved words
 reserved = [
@@ -72,7 +105,6 @@ t_DIVIDE = r"/"
 t_PERCENT = r"%"
 t_LPAREN = r"\("
 t_RPAREN = r"\)"
-t_EQUAL = r"==|="
 t_NOTEQUAL = r"<>|!="
 t_BIGGER_EQUAL = r">="
 t_BIGGER = r">"
