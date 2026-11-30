@@ -128,6 +128,49 @@ def test_keyword_followed_by_punctuation_still_recognized():
     assert _tokenize("select(") == [("SELECT", "select"), ("LPAREN", "(")]
 
 
+# ---------------------------------------------------------------------------
+# EQUAL token: both spellings must normalize to the same value
+#
+# Regression test for a bug unrelated to keyword-prefix matching: t_EQUAL's
+# pattern accepts both "==" and "=", but used to be a plain string rule, so
+# t.value stayed whatever text was actually matched ("==" or "=" verbatim).
+# p_logical (yacc.py) passed that raw value straight through as a WHERE
+# condition's operator, and apply_filtering (app/etl/helpers.py) only has a
+# branch for "==" - a bare "=" matched none of its if/elif checks and fell
+# through to returning the data completely unfiltered, silently matching
+# every row instead of filtering. Normalizing t.value to "==" regardless of
+# which spelling matched fixes this at its single source.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", ["=", "=="])
+def test_equal_token_normalizes_to_double_equals_regardless_of_spelling(text):
+    assert _tokenize(text) == [("EQUAL", "==")]
+
+
+def test_where_with_bare_equals_filters_correctly(tmp_path):
+    import csv
+
+    csv_path = tmp_path / "people.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["name", "age"])
+        writer.writerow(["Alice", 30])
+        writer.writerow(["Bob", 25])
+        writer.writerow(["Cara", 40])
+
+    # A bare "=" used to parse without error but return every row, as if
+    # there were no WHERE clause at all.
+    query = f"SELECT name FROM {{csv:{csv_path}}} WHERE age = 30;"
+    compile_result = compile_to_python(query)
+    assert isinstance(compile_result, Success), (
+        f"compile failed: {compile_result.unwrap_error()}"
+    )
+    exec_result = execute_python_code(compile_result.unwrap())
+    assert isinstance(exec_result, Success), exec_result.unwrap_error().message
+    df = exec_result.unwrap()
+    assert df["name"].tolist() == ["Alice"]
+
+
 def test_query_with_keyword_prefixed_column_name_compiles_and_runs(tmp_path):
     # End-to-end regression: before the fix, selecting a column literally
     # named "order_id" would mis-tokenize into ORDER + SIMPLE_COLNAME("_id")
