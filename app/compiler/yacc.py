@@ -49,6 +49,20 @@ precedence = (
 _is_coordinate_like_column = is_coordinate_like_column
 
 
+def _strip_string_quotes(value):
+    # The STRING token keeps its surrounding double quotes (p_select's
+    # WHERE/filter codegen relies on that to embed them as valid Python
+    # literals). For a literal that becomes an actual cell/column value
+    # rather than staying embedded in a condition tree - INSERT's VALUES
+    # and UPDATE's SET assignments - those quote characters must not be
+    # part of the value itself, so they're stripped here instead of
+    # changing the shared token. Shared by p_insert and p_update rather
+    # than each keeping its own copy of the same local closure.
+    if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
 def _to_dnf_clauses(cond):
     """
     Convert a possibly-nested ON-condition tree (simple {left, right}
@@ -610,17 +624,7 @@ def p_insert(p):
     datasource = str(p[3]).replace("\\", "\\\\")
     file_type, file_path = datasource.split(":", 1)
 
-    def strip_string_quotes(value):
-        # The STRING token keeps its surrounding double quotes (p_select's
-        # WHERE/filter codegen relies on that to embed them as valid Python
-        # literals). For INSERT, the actual cell value must not include
-        # those quote characters, so strip them here instead of changing
-        # the shared token.
-        if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-            return value[1:-1]
-        return value
-
-    rows = [[strip_string_quotes(cell) for cell in row] for row in p[6]]
+    rows = [[_strip_string_quotes(cell) for cell in row] for row in p[6]]
 
     p[0] = (
         f"from app import etl\n"
@@ -628,7 +632,12 @@ def p_insert(p):
         f"\n"
         f"values = {rows!r}\n"
         f"data = pd.DataFrame(values, columns={p[4]})\n"
-        f"etl.load(data, '{file_type}', '{file_path}')\n"
+        # mode='append' is explicit (not left to etl.load's own default)
+        # because that default now means "overwrite" for a flat-file
+        # destination (see app.etl.core.load / ILoader.load) - INSERT
+        # must always add to whatever is already at the destination, for
+        # every destination kind, never replace it.
+        f"etl.load(data, '{file_type}', '{file_path}', mode='append')\n"
     )
 
 
@@ -637,7 +646,47 @@ def p_insert(p):
 ###########################
 def p_update(p):
     "update : UPDATE DATASOURCE SET assigns where SIMICOLON"
-    p[0] = None
+
+    # Previously p[0] = None unconditionally - UPDATE parsed without error
+    # but compiled to no Python code at all, so running it did nothing to
+    # any destination (and, since compile_to_python only wraps its result
+    # in Success/Failure when parsing_result is not None, calling it on a
+    # bare UPDATE/DELETE query didn't even return a Failure - it returned
+    # None itself, which crashes on the very first .unwrap()-style call a
+    # caller makes against it, same as calling .foo() on None would).
+    #
+    # Real execution: read the whole table, compute which rows the WHERE
+    # clause matches (reusing apply_filtering - the exact same FILTER
+    # mechanism SELECT's WHERE already uses, via its .index rather than
+    # its rows), assign each SET column's new value onto just those rows,
+    # and write the whole (modified) table back with mode='overwrite' -
+    # this must overwrite, not append, since `updated_data` here is the
+    # complete table (every row, matched or not), not merely the changed
+    # subset the way INSERT's `data` is merely the newly added subset.
+    datasource = str(p[2]).replace("\\", "\\\\")
+    file_type, file_path = datasource.split(":", 1)
+
+    assigns = [(column, _strip_string_quotes(value)) for column, value in p[4]]
+    where_clause = p[5]
+
+    assign_lines = "".join(
+        f"updated_data.loc[matched_index, {column!r}] = {value!r}\n"
+        for column, value in assigns
+    )
+
+    p[0] = (
+        f"from app import etl\n"
+        f"\n"
+        f"extracted_data = etl.extract('{file_type}', '{file_path}')\n"
+        f"where_tree = {where_clause!r}\n"
+        f"if where_tree:\n"
+        f"    matched_index = etl.apply_filtering(extracted_data, where_tree).index\n"
+        f"else:\n"
+        f"    matched_index = extracted_data.index\n"  # no WHERE - every row matches
+        f"updated_data = extracted_data.copy()\n"
+        f"{assign_lines}"
+        f"etl.load(updated_data, '{file_type}', '{file_path}', mode='overwrite')\n"
+    )
 
 
 ###########################
@@ -647,7 +696,36 @@ def p_update(p):
 
 def p_delete(p):
     "delete : DELETE FROM DATASOURCE where"
-    p[0] = None
+
+    # Previously p[0] = None unconditionally, for the same reason and
+    # with the same consequences as p_update above: DELETE parsed but
+    # didn't actually remove anything, and compile_to_python returned a
+    # bare None instead of a Success/Failure for it.
+    #
+    # Real execution: read the whole table, compute which rows the WHERE
+    # clause matches (no WHERE at all means every row matches, same as
+    # plain "DELETE FROM table" in SQL), keep only the rows that did NOT
+    # match, and write the remaining table back with mode='overwrite' -
+    # `remaining_data` is the complete surviving table, not a subset to
+    # add, so this must replace the destination's contents, not append
+    # to them.
+    datasource = str(p[3]).replace("\\", "\\\\")
+    file_type, file_path = datasource.split(":", 1)
+
+    where_clause = p[4]
+
+    p[0] = (
+        f"from app import etl\n"
+        f"\n"
+        f"extracted_data = etl.extract('{file_type}', '{file_path}')\n"
+        f"where_tree = {where_clause!r}\n"
+        f"if where_tree:\n"
+        f"    matched_index = etl.apply_filtering(extracted_data, where_tree).index\n"
+        f"    remaining_data = extracted_data.loc[~extracted_data.index.isin(matched_index)]\n"
+        f"else:\n"
+        f"    remaining_data = extracted_data.iloc[0:0]\n"  # no WHERE - delete every row
+        f"etl.load(remaining_data, '{file_type}', '{file_path}', mode='overwrite')\n"
+    )
 
 
 ##########################
@@ -1025,7 +1103,13 @@ def p_assign(p):
 
 def p_assigns(p):
     "assigns : assign COMMA assigns"
-    p[0] = [p[1]].extend(p[3])
+    # list.extend() mutates in place and returns None, so this used to set
+    # p[0] to None - silently - whenever SET had more than one assignment
+    # (e.g. "SET a = 1, b = 2"), discarding every assign after the first.
+    # Confirmed directly: a two-column SET compiled without error but
+    # p[0] (the whole assigns list UPDATE's codegen depends on) came back
+    # None instead of the expected [(col1, val1), (col2, val2)].
+    p[0] = [p[1]] + p[3]
 
 
 def p_assigns_end(p):

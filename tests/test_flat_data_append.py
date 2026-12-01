@@ -2,16 +2,25 @@
 Regression tests for app.etl.data.local.flat_data: INSERT INTO a flat-file
 destination (CSV/Excel/JSON/XML/HTML) must append the new row(s) to
 whatever is already there, not replace the whole file with just the new
-row(s).
+row(s)); SELECT ... INTO (and UPDATE/DELETE, see test_update_delete.py)
+must still overwrite their destination with exactly what they pass.
 
 INSERT's generated code only ever builds a DataFrame of the newly inserted
-row(s) and passes that to etl.load() (see p_insert in app/compiler/yacc.py) -
-there is no step anywhere that reads the destination first - so the
-loader itself is entirely responsible for not discarding existing content,
-and for not leaking a stray index column into the file on every round trip
-(to_excel/to_xml/to_html all write the DataFrame's index as real column/
-field data by default, which a second insert's read-back would then treat
-as ordinary data, compounding further on every subsequent insert).
+row(s) and passes that to etl.load(..., mode='append') (see p_insert in
+app/compiler/yacc.py) - there is no step anywhere that reads the
+destination first - so the loader itself is entirely responsible for not
+discarding existing content in that mode, and for not leaking a stray
+index column into the file on every round trip (to_excel/to_xml/to_html
+all write the DataFrame's index as real column/field data by default,
+which a second insert's read-back would then treat as ordinary data,
+compounding further on every subsequent insert).
+
+`mode` defaults to "overwrite" on every flat loader's load() - this is
+not merely INSERT's problem to opt out of: SELECT ... INTO (p_select's
+INTO clause) calls etl.load() with no mode at all and has always meant
+"replace the destination with exactly this data" since before `mode`
+existed, so changing that default would silently turn every INTO query
+into an accumulating append across repeated runs.
 
 Covers both ends: the loader classes directly (unit level) and INSERT
 compiled and executed through the full compiler/ETL pipeline (end to end).
@@ -69,22 +78,50 @@ def test_load_appends_across_three_calls_with_no_extra_columns(tmp_path, loader_
     path = str(tmp_path / f"out.{ext}")
     loader = loader_cls(path)
 
-    loader.load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]))
-    loader.load(pd.DataFrame([["Bob", 25]], columns=["name", "age"]))
-    loader.load(pd.DataFrame([["Cara", 40]], columns=["name", "age"]))
+    loader.load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]), mode="append")
+    loader.load(pd.DataFrame([["Bob", 25]], columns=["name", "age"]), mode="append")
+    loader.load(pd.DataFrame([["Cara", 40]], columns=["name", "age"]), mode="append")
 
     result = reader(path)
     assert sorted(result["name"].tolist()) == ["Alice", "Bob", "Cara"]
     assert list(result.columns) == ["name", "age"]
 
 
+@pytest.mark.parametrize(
+    "loader_cls,ext,reader",
+    [
+        (CSVFlatData, "csv", lambda p: pd.read_csv(p)),
+        (EXCELFlatData, "xlsx", lambda p: pd.read_excel(p)),
+        (JSONFlatData, "json", lambda p: pd.read_json(p)),
+        (XMLFlatData, "xml", lambda p: pd.read_xml(p)),
+        (HTMLFlatData, "html", lambda p: pd.read_html(p)[0]),
+    ],
+)
+def test_load_with_no_mode_argument_overwrites_not_appends(tmp_path, loader_cls, ext, reader):
+    # The default (no `mode` passed at all) must still mean "overwrite" -
+    # this is what SELECT ... INTO relies on, since it calls etl.load()
+    # with no mode of its own.
+    path = str(tmp_path / f"out.{ext}")
+    loader = loader_cls(path)
+
+    loader.load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]))
+    loader.load(pd.DataFrame([["Bob", 25]], columns=["name", "age"]))
+
+    result = reader(path)
+    assert result["name"].tolist() == ["Bob"], (
+        "a second load() with no mode argument should have replaced the "
+        f"file's contents, not appended to them - got {result}"
+    )
+
+
 def test_csv_load_onto_preexisting_file_not_written_by_this_loader(tmp_path):
-    # Confirms the fix works for a file INSERT didn't create itself, not
-    # only for a file this engine has already appended to once.
+    # Confirms the append fix works for a file INSERT didn't create
+    # itself, not only for a file this engine has already appended to
+    # once.
     path = str(tmp_path / "preexisting.csv")
     pd.DataFrame([["Zed", 99]], columns=["name", "age"]).to_csv(path, index=False)
 
-    CSVFlatData(path).load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]))
+    CSVFlatData(path).load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]), mode="append")
 
     result = pd.read_csv(path)
     assert sorted(result["name"].tolist()) == ["Alice", "Zed"]
@@ -94,7 +131,7 @@ def test_csv_load_onto_existing_but_empty_file_writes_a_header(tmp_path):
     path = str(tmp_path / "empty.csv")
     open(path, "w").close()  # exists, but zero bytes - no header written yet
 
-    CSVFlatData(path).load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]))
+    CSVFlatData(path).load(pd.DataFrame([["Alice", 30]], columns=["name", "age"]), mode="append")
 
     result = pd.read_csv(path)
     assert result["name"].tolist() == ["Alice"]
@@ -129,3 +166,23 @@ def test_insert_into_flat_file_appends_instead_of_overwriting(tmp_path, file_typ
     assert list(df.columns) == ["name", "age"], (
         f"expected no stray index-derived columns, got columns {list(df.columns)}"
     )
+
+
+def test_select_into_overwrites_destination_on_repeated_runs(tmp_path):
+    # Regression test for a bug introduced by (and fixed alongside) the
+    # INSERT-append fix above: etl.load() briefly had no way to mean
+    # anything but "append", which made SELECT ... INTO - a completely
+    # different statement that happens to call the same etl.load() with
+    # no mode of its own - silently accumulate duplicate rows on every
+    # run instead of replacing its destination's contents each time.
+    src_path = tmp_path / "source.csv"
+    dst_path = tmp_path / "dest.csv"
+    with open(src_path, "w", newline="", encoding="utf-8") as f:
+        f.write("name,age\nAlice,30\nBob,25\n")
+
+    query = f"SELECT name, age INTO {{csv:{dst_path}}} FROM {{csv:{src_path}}};"
+    run_query(query)
+    run_query(query)  # running the same query again must not duplicate rows
+
+    result = pd.read_csv(dst_path)
+    assert result["name"].tolist() == ["Alice", "Bob"]

@@ -61,11 +61,20 @@ class IDatabase(FieldPathBase, IExtractor, ILoader, ABC):
         )
 
     @final
-    def load(self, data: pd.DataFrame):
+    def load(self, data: pd.DataFrame, mode: str = "append") -> None:
+        # Default stays "append", unchanged from before `mode` existed -
+        # this already was, and remains, the right behavior for INSERT and
+        # the only behavior this ever had for SELECT ... INTO targeting a
+        # database. mode="overwrite" (if_exists="replace") is for
+        # UPDATE/DELETE, which read the whole table, modify it in pandas,
+        # and need to write the resulting whole table back in place of
+        # the old one rather than adding to it.
+        #
         # pandas' to_sql builds its INSERT through SQLAlchemy's own Table/
         # Column objects, which quote the identifier safely on every
         # supported backend, so no extra quoting is needed here.
-        data.to_sql(self.table_name, self.engine, if_exists="append", index=False)
+        if_exists = "replace" if mode == "overwrite" else "append"
+        data.to_sql(self.table_name, self.engine, if_exists=if_exists, index=False)
 
 
 class MSSQLDatabase(IDatabase):
