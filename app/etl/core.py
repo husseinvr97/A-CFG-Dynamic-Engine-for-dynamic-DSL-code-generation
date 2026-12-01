@@ -1,4 +1,4 @@
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Optional, Tuple
 import pandas as pd
 from app.compiler.ast_nodes import *
 from app.etl.data.data_factories import (
@@ -529,10 +529,31 @@ def join_with_or(
     return result
 
 
-def load(data: pd.DataFrame, source_type: str, data_destination: str) -> None:
+def load(
+    data: pd.DataFrame,
+    source_type: str,
+    data_destination: str,
+    mode: Optional[str] = None,
+) -> None:
+    # `mode` is left unset by default and only forwarded when a caller
+    # explicitly asks for one, rather than picking a single default here
+    # and forcing every destination kind onto it. That matters because
+    # flat-file loaders and the database loader each already had their
+    # own, different, pre-existing meaning for "no mode specified" before
+    # `mode` existed at all: a flat file was overwritten outright (used by
+    # SELECT ... INTO), while a database table was always appended to
+    # (also used by SELECT ... INTO, just for that destination kind).
+    # Forcing a single default here would silently change one of those
+    # two long-standing, real behaviors for every caller that doesn't
+    # pass `mode` - INSERT and UPDATE/DELETE do pass it explicitly
+    # ("append" and "overwrite" respectively), so this only affects
+    # SELECT ... INTO, which doesn't.
     try:
         data_loader: ILoader = LoaderDataFactory.create(source_type, data_destination)
-        data_loader.load(data)
+        if mode is None:
+            data_loader.load(data)
+        else:
+            data_loader.load(data, mode=mode)
     except Exception as e:
         raise Exception(f"Error loading data to '{source_type}:{data_destination}': {str(e)}")
 
