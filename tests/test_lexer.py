@@ -196,3 +196,70 @@ def test_query_with_keyword_prefixed_column_name_compiles_and_runs(tmp_path):
     df = exec_result.unwrap()
     assert list(df.columns) == ["order_id", "description"]
     assert len(df) == 2
+
+
+# ---------------------------------------------------------------------------
+# FLOATNUMBER: a zero-valued decimal at the very end of a query
+#
+# Known issue #9. t_FLOATNUMBER's pattern used to carry a negative lookahead,
+# (?!0(\.0+)?$), meant to keep it from ever matching an all-zero decimal
+# value. PLY matches its one master regex against the *whole* remaining
+# lexer buffer at the current position, so the "$" in that lookahead
+# anchored to the end of the entire query text, not to the end of whatever
+# this token would consume - it only ever fired when the zero-valued
+# decimal sat at the literal end of input (or just before a trailing
+# newline). There it blocked FLOATNUMBER's full match but didn't stop the
+# lexer from then matching a bare "0" as POSITIVE_INTNUMBER and re-trying
+# FLOATNUMBER on the leftover fractional part, so e.g. "0.0" at the very
+# end of a query mis-tokenized into POSITIVE_INTNUMBER(0) followed by a
+# stray FLOATNUMBER(0.0) instead of one FLOATNUMBER(0.0) token - which then
+# failed to parse. DELETE was the statement most exposed to this, since
+# (separately) its grammar accepted no trailing SIMICOLON, so a WHERE
+# clause ending in a bare zero-valued decimal had nothing after it to dodge
+# the bug with.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "text",
+    ["0.0", "0.00", "+0.0", "0.", ".0", "0.0\n"],
+)
+def test_zero_decimal_at_end_of_query_is_a_single_float_token(text):
+    tokens = _tokenize(text)
+    assert tokens == [("FLOATNUMBER", 0.0)], (
+        f"{text!r} mis-tokenized at end of input: {tokens}"
+    )
+
+
+@pytest.mark.parametrize("suffix", [";", " ", "\n AND x = 1"])
+def test_zero_decimal_not_at_end_of_query_is_unaffected(suffix):
+    # These already worked before the fix; kept as a control so a future
+    # change to the float regex can't silently break the common case while
+    # "fixing" the end-of-query one.
+    tokens = _tokenize("0.0" + suffix)
+    assert tokens[0] == ("FLOATNUMBER", 0.0)
+
+
+def test_delete_where_ending_in_zero_decimal_with_no_semicolon_compiles_and_runs(
+    tmp_path,
+):
+    # End-to-end regression: before the fix, this exact shape - DELETE's
+    # WHERE ending in a bare zero-valued decimal, with no trailing ';' -
+    # mis-tokenized and failed to parse at all.
+    csv_path = tmp_path / "people.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        f.write("name,age\nAlice,30.0\nBob,0.0\nCara,25.0\n")
+
+    query = f'DELETE FROM {{csv:{csv_path}}} WHERE age = 0.0'
+    compile_result = compile_to_python(query)
+    assert isinstance(compile_result, Success), (
+        f"compile failed: {compile_result.unwrap_error()}"
+    )
+    exec_result = execute_python_code(compile_result.unwrap())
+    assert isinstance(exec_result, Success), (
+        f"execution failed: {exec_result.unwrap_error().message}"
+    )
+
+    import pandas as pd
+
+    df = pd.read_csv(csv_path)
+    assert sorted(df["name"].tolist()) == ["Alice", "Cara"]

@@ -104,10 +104,15 @@ def test_update_without_where_updates_every_row(tmp_path):
 # ---------------------------------------------------------------------------
 # DELETE
 #
-# The grammar for `delete` has no trailing SIMICOLON (a separate, already
-# known issue - see the "Known Issues" doc entry on a trailing bare 0/0.0
-# at end of query), so these queries deliberately omit the ";" other
-# statements end with.
+# The grammar for `delete` used to have no trailing SIMICOLON rule at all
+# (unlike select/insert/update, which all require one) - fixed as part of
+# known issue #9, alongside a separate lexer bug where a bare zero-valued
+# decimal at the very end of a query (e.g. "WHERE age = 0.0" with nothing
+# after it) mis-tokenized into two tokens and failed to parse (see
+# test_lexer.py's test_zero_decimal_at_end_of_query_is_a_single_float_token
+# and the end-to-end test right after it). The trailing ';' is optional
+# rather than required, so every pre-existing query that omits it keeps
+# working exactly as before - the tests below cover both forms.
 # ---------------------------------------------------------------------------
 
 def test_delete_with_where_removes_only_matching_rows(tmp_path):
@@ -120,11 +125,34 @@ def test_delete_with_where_removes_only_matching_rows(tmp_path):
     assert sorted(df["name"].tolist()) == ["Alice", "Cara"]
 
 
+def test_delete_with_where_and_trailing_semicolon_removes_only_matching_rows(
+    tmp_path,
+):
+    path = tmp_path / "people.csv"
+    _write_people_csv(path)
+
+    run_query(f'DELETE FROM {{csv:{path}}} WHERE name = "Bob";')
+
+    df = pd.read_csv(path)
+    assert sorted(df["name"].tolist()) == ["Alice", "Cara"]
+
+
 def test_delete_without_where_removes_every_row_but_keeps_columns(tmp_path):
     path = tmp_path / "people.csv"
     _write_people_csv(path)
 
     run_query(f"DELETE FROM {{csv:{path}}}")
+
+    df = pd.read_csv(path)
+    assert len(df) == 0
+    assert list(df.columns) == ["name", "age"]
+
+
+def test_delete_without_where_with_trailing_semicolon_removes_every_row(tmp_path):
+    path = tmp_path / "people.csv"
+    _write_people_csv(path)
+
+    run_query(f"DELETE FROM {{csv:{path}}};")
 
     df = pd.read_csv(path)
     assert len(df) == 0

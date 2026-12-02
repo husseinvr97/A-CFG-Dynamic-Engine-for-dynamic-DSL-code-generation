@@ -357,8 +357,31 @@ def t_STRING(t):
 # ! Don't Change the order of these functions due not cause a conflict in the lexer
 
 
-# this will accept any float number except 0 or +0,-0 or ([+ or -] then any seuqence of 0s only)
-@TOKEN(r"[+-]?(?!0(\.0+)?$)(\d+\.\d*|\.\d+)")
+# Known-issue fix: a zero-valued decimal (0.0, 0.00, +0.0, ...) at the very
+# end of a query used to mis-tokenize into two separate tokens - e.g.
+# "WHERE age = 0.0" (no trailing ';') produced POSITIVE_INTNUMBER(0) followed
+# by a stray FLOATNUMBER(0.0), instead of one FLOATNUMBER(0.0) token - which
+# then failed to parse. Confirmed this only happened at the literal end of
+# the whole query text (or just before a trailing newline), never mid-query
+# (e.g. "WHERE age = 0.0;" already tokenized correctly as a single
+# FLOATNUMBER(0.0)); DELETE is the statement most exposed to this, since its
+# grammar accepts no trailing SIMICOLON.
+#
+# Root cause: this regex used to carry a negative lookahead,
+# `(?!0(\.0+)?$)`, meant to keep FLOATNUMBER from ever matching an all-zero
+# decimal value. But PLY builds one master regex and matches it against the
+# *entire* remaining lexer buffer at the current position, so "$" in a
+# lookahead anchors to the end of the whole query, not to the end of
+# whatever this token would consume - the lookahead only ever fired when the
+# zero happened to sit at the true end of input. There it blocked
+# FLOATNUMBER's full-token match but did not stop the lexer from then
+# matching a bare "0" as POSITIVE_INTNUMBER and re-trying FLOATNUMBER on the
+# leftover ".0", producing two tokens. The lookahead was also inconsistent
+# even at EOF - e.g. "00.0" was never blocked by it in the first place - so
+# it did not reliably achieve its own stated goal. Removing it makes
+# zero-valued decimals tokenize the same single-FLOATNUMBER way everywhere,
+# matching how they already behaved anywhere but the very end of a query.
+@TOKEN(r"[+-]?(\d+\.\d*|\.\d+)")
 def t_FLOATNUMBER(t):
     t.value = float(t.value)
     return t
