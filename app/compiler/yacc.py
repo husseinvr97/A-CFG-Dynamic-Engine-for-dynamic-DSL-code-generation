@@ -695,8 +695,19 @@ def p_update(p):
 
 
 def p_delete(p):
-    "delete : DELETE FROM DATASOURCE where"
+    """delete : DELETE FROM DATASOURCE where SIMICOLON
+    | DELETE FROM DATASOURCE where"""
 
+    # Known-issue fix: DELETE's grammar used to accept no trailing SIMICOLON
+    # at all, unlike select/insert/update (which all require one). That
+    # wasn't just a style gap: a WHERE clause ending in a zero-valued
+    # decimal with no trailing ';' used to fail to parse due to a lexer bug
+    # (see t_FLOATNUMBER's comment in lex.py) precisely because DELETE had
+    # no way to end in anything other than that literal. The lexer bug is
+    # fixed separately; this grammar change makes DELETE's own trailing ';'
+    # optional (rather than required, as in the other statements) so as not
+    # to break any existing query that already omits it.
+    #
     # Previously p[0] = None unconditionally, for the same reason and
     # with the same consequences as p_update above: DELETE parsed but
     # didn't actually remove anything, and compile_to_python returned a
