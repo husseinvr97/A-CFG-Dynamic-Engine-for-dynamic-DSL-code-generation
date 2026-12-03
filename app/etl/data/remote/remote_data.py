@@ -140,8 +140,14 @@ class GEEDataExtractor(FieldPathBase, IExtractor):
         dfs = []
 
         for dataset in datasets:
+            # Known-issue fix: collect()'s old signature had no `dataset`
+            # parameter at all, so this keyword-argument call always raised
+            # a TypeError before ever reaching Earth Engine. `dataset=`
+            # (not the old `satellite=`) to match collect_area()'s own
+            # parameter name just below, now that both route through the
+            # same generic, arbitrary-dataset loader.
             df = collector.collect(
-                satellite=dataset,
+                dataset=dataset,
                 start_date=start,
                 end_date=end,
                 longitude=float(lon),

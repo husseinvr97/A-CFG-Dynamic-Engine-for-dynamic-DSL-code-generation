@@ -8,14 +8,38 @@ class GoogleEarthAPIDataCollector:
         ee.Authenticate()
         ee.Initialize(project=projectname)
 
-    def collect(self, start_date, end_date, longitude, latitude, scale):
-        dataset = "ECMWF/ERA5_LAND/DAILY_AGGR"
-        df = self.__load_data_from_dataset(
+    def collect(self, dataset, start_date, end_date, longitude, latitude, scale):
+        """Collect data from Earth Engine for a single point, for whatever
+        dataset was requested.
+
+        Known-issue fix (point-coordinate query form always errored,
+        hardcoded to the wrong dataset): this method used to take no
+        `dataset` argument at all and unconditionally query
+        "ECMWF/ERA5_LAND/DAILY_AGGR" via __load_data_from_dataset, then
+        run its result through __process_data - which only knows how to
+        derive ERA5-specific weather columns (temperature_2m,
+        soil_temperature_level_1, ...) and raises a KeyError against any
+        other dataset's bands. Worse, GEEDataExtractor.extract() (the only
+        caller, in remote_data.py) always calls this with a
+        `dataset=<requested dataset>` keyword argument - which this
+        method's old signature didn't accept at all, so every call raised
+        a TypeError before ever reaching Earth Engine, regardless of what
+        dataset was asked for.
+
+        Now routes through __load_generic_dataset, the same
+        band-homogenizing, arbitrary-dataset loader collect_area() already
+        uses (successfully) for the AREA(...) polygon form - so a point
+        query behaves the same way as an area query for any dataset, not
+        just ERA5. __load_data_from_dataset/__process_data/DataProcessor
+        below are left as-is (no longer reachable from here) rather than
+        removed, since that ERA5-specific weather-column derivation is a
+        separate concern from this bug and nothing else in the codebase
+        calls it.
+        """
+        return self.__load_generic_dataset(
             dataset, start_date, end_date, longitude, latitude, scale
         )
-        weather_df = self.__process_data(df)
-        return weather_df
-    
+
     def collect_area(self, dataset, start_date, end_date, coordinates):
         """Collect data from Earth Engine for a polygon area."""
         
