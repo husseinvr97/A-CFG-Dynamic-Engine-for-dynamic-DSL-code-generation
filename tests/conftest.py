@@ -105,6 +105,31 @@ def datasets(tmp_path):
 
 
 @pytest.fixture
+def sales_dataset(tmp_path):
+    """
+    A small table with numeric columns across several categories, for
+    exercising arithmetic expressions (known issue #8) in WHERE, SELECT,
+    GROUP BY and ORDER BY. Deliberately has two rows per category so
+    GROUP BY actually collapses rows, and no two (price, quantity) pairs
+    share a price*quantity/price-quantity value by coincidence, so each
+    test's expected values are unambiguous.
+    """
+    path = str(tmp_path / "sales.csv")
+    _write_csv(
+        path,
+        ["category", "price", "quantity"],
+        [
+            ["A", 10, 1],
+            ["A", 20, 2],
+            ["B", 10, 3],
+            ["B", 5, 4],
+            ["C", 100, 1],
+        ],
+    )
+    return path
+
+
+@pytest.fixture
 def tolerance_datasets(tmp_path):
     """
     Two tables whose coordinates are close but not identical, to exercise

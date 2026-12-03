@@ -44,6 +44,100 @@ def column_index_to_column_name(
     return ColumnNameNode(data.columns[parameter.index])
 
 
+# Known-issue fix (#8): known issue #8 - arithmetic was accepted nowhere in
+# the language, though the lexer already emitted PLUS/MINUS/TIMES/DIVIDE/
+# PERCENT tokens. app.compiler.yacc now parses an arithmetic expression
+# into a tagged tree {"type": "+"|"-"|"*"|"/"|"%", "left": ..., "right":
+# ...} - the same dict shape WHERE's AND/OR/NOT tree already used - in
+# WHERE, SELECT, GROUP BY and ORDER BY alike. evaluate_expression is the
+# one shared runtime evaluator for that tree, used two different ways:
+#   - WHERE (apply_filtering below) evaluates it directly into a pandas
+#     Series to build a comparison mask - no new column needed, since
+#     filtering never needs to name a persisted result.
+#   - SELECT/GROUP BY/ORDER BY (app.etl.core.transform_select) instead
+#     materialize it into a real, synthetically-named column on the
+#     DataFrame *before* any of the existing grouping/ordering/aggregation
+#     code runs, then hand that code a plain column name exactly like
+#     today - so apply_groupby, apply_groupby_with_order,
+#     apply_order_by_without_groupby and generate_aggregation_row need no
+#     changes at all to support arithmetic.
+_ARITHMETIC_OPERATORS = {
+    "+": lambda left, right: left + right,
+    "-": lambda left, right: left - right,
+    "*": lambda left, right: left * right,
+    "/": lambda left, right: left / right,
+    "%": lambda left, right: left % right,
+}
+
+
+def evaluate_expression(data: pd.DataFrame, expression: Any):
+    """
+    Resolve one WHERE/SELECT/GROUP BY/ORDER BY operand against `data`:
+    a bare column name, a quoted string literal, a "[N]" positional column
+    index, an already-literal Python number (NUMBER is converted to a real
+    int/float at parse time, so it never arrives as a string here), or an
+    arithmetic expression tree. Returns a pandas Series for anything that
+    touches a column, or a plain scalar for a literal with no column
+    reference at all.
+
+    This reproduces exactly the leaf-resolution rules apply_filtering used
+    before this fix (quoted-string / "[N]" / bare-column-name), so every
+    pre-existing WHERE query resolves identically - the dict (arithmetic
+    tree) branch is the only new case.
+    """
+    if isinstance(expression, dict):
+        operator = expression["type"]
+        left = evaluate_expression(data, expression["left"])
+        right = evaluate_expression(data, expression["right"])
+        return _ARITHMETIC_OPERATORS[operator](left, right)
+
+    if isinstance(expression, str):
+        if expression.startswith('"') and expression.endswith('"'):
+            return expression[1:-1]
+        if expression.startswith("[") and expression.endswith("]"):
+            column_number = int(expression[1:-1])
+            return data[data.columns[column_number]]
+        return data[expression]
+
+    return expression
+
+
+_ARITH_OP_WORDS = {
+    "+": "plus",
+    "-": "minus",
+    "*": "times",
+    "/": "div",
+    "%": "mod",
+}
+
+
+def _arith_expr_display_name(expr) -> str:
+    """Deterministic, readable auto-name for an unaliased computed column
+    (SELECT's "columns : arith_expr" and GROUP BY/ORDER BY's own computed
+    expressions), mirroring how aggregation_function's own result columns
+    are already auto-named (f"{func}_{column}"). "price * 2" ->
+    "price_times_2"; "price * quantity + 1" -> "price_times_quantity_plus_1".
+
+    Lives here (rather than in app.compiler.yacc, where it was first
+    written for SELECT's parse-time auto-naming) because it's needed at
+    RUNTIME too: GROUP BY and ORDER BY materialize their computed
+    expressions in app.etl.core.transform_select, which only has the bare
+    expr dict to work from at that point, no compiler context - one shared
+    implementation avoids the two ever silently drifting apart.
+    """
+    if isinstance(expr, dict):
+        left = _arith_expr_display_name(expr["left"])
+        right = _arith_expr_display_name(expr["right"])
+        return f"{left}_{_ARITH_OP_WORDS[expr['type']]}_{right}"
+    if isinstance(expr, str):
+        # A bare column name, a "[N]" positional index, or a quoted string
+        # literal - stringify whatever it is into something name-safe.
+        return expr.strip('"').strip("[]").replace(".", "_")
+    if isinstance(expr, float) and expr.is_integer():
+        return str(int(expr))
+    return str(expr).replace(".", "_").replace("-", "neg")
+
+
 def apply_filtering(data: pd.DataFrame, filters_expressions_tree: dict) -> pd.DataFrame:
     # if it's a unary expression
     if len(filters_expressions_tree) == 2:
@@ -87,25 +181,19 @@ def apply_filtering(data: pd.DataFrame, filters_expressions_tree: dict) -> pd.Da
             data = data.loc[data.index.isin(left.index) & data.index.isin(right.index)]
         return data[~data.index.duplicated(keep="first")]
 
-    left_operand: str = filters_expressions_tree["left"]
-
-    right_operand = filters_expressions_tree["right"]
-    # region get the value in the right operand and check if it is an int or float or string or its a column passed by name or number
-    if type(right_operand) == str:
-        if right_operand.startswith('"') and right_operand.endswith('"'):
-            right_operand: str = right_operand[1:-1]
-        elif right_operand.startswith("[") and right_operand.endswith("]"):
-            column_number = int(right_operand[1:-1])
-            right_operand: pd.DataFrame = data[data.columns[column_number]]
-        else:
-            right_operand: pd.DataFrame = data[right_operand]
-    # endregion
-    # get the column in the left operand and check if its passed by name or number
-    if left_operand.startswith("[") and left_operand.endswith("]"):
-        column_number = int(left_operand[1:-1])
-        left_operand = data[data.columns[column_number]]
-    else:
-        left_operand = data[left_operand]
+    # Known-issue fix (#8): left/right used to be resolved inline here,
+    # by hand, with two *different* sets of rules (right_operand checked
+    # for a quoted string / "[N]" index / bare column name; left_operand
+    # only ever checked for "[N]" index / bare column name, since nothing
+    # before this fix ever put a quoted string or a dict on the left of a
+    # comparison). evaluate_expression (above) now does both sides
+    # identically, reproducing those exact same leaf rules for a plain
+    # column/string/index/number - so no previously-valid query's result
+    # changes - while additionally resolving an arithmetic expression tree
+    # on either side, directly into a pandas Series, with no new column
+    # needing to be materialized just to filter by it.
+    left_operand = evaluate_expression(data, filters_expressions_tree["left"])
+    right_operand = evaluate_expression(data, filters_expressions_tree["right"])
 
     if operator == "like":
         return data[
@@ -360,6 +448,20 @@ def apply_groupby_with_order(
 ) -> pd.DataFrame:
     order_parameters = order_by_node.parameters
     test_set = set(groupby_columns)
+    # Known-issue fix (#8, ORDER BY clause): same materialize-first
+    # treatment as apply_order_by_without_groupby above, for an ORDER BY
+    # ExpressionNode alongside a GROUP BY. Unlike the no-groupby case, the
+    # materialized column must also be a *group by* column (sorting a
+    # grouped/aggregated result by anything else is meaningless - pandas'
+    # own groupby.agg().reset_index() has already collapsed every row down
+    # to one per groupby_columns combination), so this mirrors the
+    # existing ColumnNameNode "is it in group by" check below, keyed off
+    # the expression tree's own auto-generated alias.
+    if any(
+        type(order_parameter.parameter) is ExpressionNode
+        for order_parameter in order_parameters
+    ):
+        df = df.copy()
     for order_parameter in order_parameters:
         if type(order_parameter.parameter) is ColumnIndexNode:
             order_parameter.parameter = column_index_to_column_name(
@@ -372,6 +474,12 @@ def apply_groupby_with_order(
             order_parameter.parameter.column = column_index_to_column_name(
                 df, order_parameter.parameter.column
             )
+        elif type(order_parameter.parameter) is ExpressionNode:
+            alias = _arith_expr_display_name(order_parameter.parameter.expr)
+            if alias not in test_set:
+                raise Exception(f"column {alias} is not in group by")
+            df[alias] = evaluate_expression(df, order_parameter.parameter.expr)
+            order_parameter.parameter = ColumnNameNode(alias)
         elif type(order_parameter.parameter) is ColumnNameNode:
             if order_parameter.parameter.name not in test_set:
                 raise Exception(
@@ -501,11 +609,27 @@ def apply_order_by_without_groupby(data: pd.DataFrame, order_by_node: OrderByNod
         raise Exception(
             "there are aggregation columns in order by you should use group by"
         )
+    # Known-issue fix (#8, ORDER BY clause): an ORDER BY parameter may now
+    # be an ExpressionNode (a bare arithmetic-expression tree, from the new
+    # "custom_column : arith_expr" grammar alternative). Materialize it
+    # into a real, synthetically-named column on `data` right here, then
+    # swap it for an ordinary ColumnNameNode pointing at that column - so
+    # the rest of this function (which only knows ColumnNameNode/
+    # ColumnIndexNode) needs no further changes.
+    if any(
+        type(order_parameter.parameter) is ExpressionNode
+        for order_parameter in order_parameters
+    ):
+        data = data.copy()
     for order_parameter in order_parameters:
         if type(order_parameter.parameter) is ColumnIndexNode:
             order_parameter.parameter = column_index_to_column_name(
                 data, order_parameter.parameter
             )
+        elif type(order_parameter.parameter) is ExpressionNode:
+            alias = _arith_expr_display_name(order_parameter.parameter.expr)
+            data[alias] = evaluate_expression(data, order_parameter.parameter.expr)
+            order_parameter.parameter = ColumnNameNode(alias)
 
     order_columns = [order_param.parameter.name for order_param in order_parameters]
     order_ways_boolean = [

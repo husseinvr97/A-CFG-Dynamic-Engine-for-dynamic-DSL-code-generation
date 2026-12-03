@@ -12,11 +12,13 @@ from app.etl.helpers import (
     apply_groupby_with_order,
     check_if_column_names_is_in_group_by,
     convert_select_column_indices_to_name,
+    evaluate_expression,
     generate_aggregation_row,
     get_unique,
     group_by_columns_names,
     apply_order_by_without_groupby,
     is_coordinate_like_column,
+    _arith_expr_display_name,
 )
 
 
@@ -29,6 +31,34 @@ def extract(data_source_type: str, data_source_path: str) -> pd.DataFrame:
 
 
 def transform_select(data: pd.DataFrame, criteria: dict) -> pd.DataFrame:
+    # Known-issue fix (#8): a SELECT item may now be a computed-column
+    # marker, the 3-tuple ("__expr__", expr_tree, alias) that
+    # app.compiler.yacc's new "arith_expr [AS alias]" grammar produces.
+    # Materializing each one into a real, named column on `data` right
+    # here - before any of the rest of this function (aggregation
+    # detection, filtering, grouping, ordering) ever runs - means none of
+    # that other code needs to know computed columns exist at all: by the
+    # time it sees criteria["COLUMNS"], every entry is a plain column-name
+    # string or an ordinary aggregation tuple, exactly as before this fix.
+    # (GROUP BY's own existing validation just below - a selected column
+    # that isn't in the GROUP BY list raises an error - applies to a
+    # computed column's alias exactly the way it already applies to a
+    # plain one; nothing new needed there either.)
+    if criteria["COLUMNS"] != "__all__" and any(
+        isinstance(item, tuple) and len(item) == 3 and item[0] == "__expr__"
+        for item in criteria["COLUMNS"]
+    ):
+        data = data.copy()
+        materialized_columns = []
+        for item in criteria["COLUMNS"]:
+            if isinstance(item, tuple) and len(item) == 3 and item[0] == "__expr__":
+                _marker, expr_tree, alias = item
+                data[alias] = evaluate_expression(data, expr_tree)
+                materialized_columns.append(alias)
+            else:
+                materialized_columns.append(item)
+        criteria = {**criteria, "COLUMNS": materialized_columns}
+
     are_select_columns_aggregation = False
     if criteria["COLUMNS"] != "__all__":
         are_select_columns_aggregation = all(
@@ -47,7 +77,35 @@ def transform_select(data: pd.DataFrame, criteria: dict) -> pd.DataFrame:
         data = apply_order_by_without_groupby(data, order_by_node)
 
     if criteria["GROUP"]:
-        groupby_columns = get_unique(group_by_columns_names(data, criteria["GROUP"]))
+        # Known-issue fix (#8, GROUP BY clause): a GROUP BY item may now be
+        # a bare arithmetic-expression tree (dict), from the new
+        # "group_columns : arith_expr" grammar alternative in
+        # app.compiler.yacc (unlike SELECT's computed columns, GROUP BY
+        # has no "AS alias" form, so there's no marker tuple here - just
+        # the dict itself sitting alongside the existing plain column-name
+        # strings). Materialize each one into a real, synthetically-named
+        # column on `data` right here, before group_by_columns_names ever
+        # runs, and swap the dict for its plain alias string in the group
+        # list - so group_by_columns_names, apply_groupby,
+        # apply_groupby_with_order and check_if_column_names_is_in_group_by
+        # all keep seeing nothing but ordinary column-name strings, exactly
+        # as before this fix.
+        group_columns_expressions = criteria["GROUP"]
+        if any(isinstance(item, dict) for item in group_columns_expressions):
+            data = data.copy()
+            materialized_group_columns = []
+            for item in group_columns_expressions:
+                if isinstance(item, dict):
+                    alias = _arith_expr_display_name(item)
+                    data[alias] = evaluate_expression(data, item)
+                    materialized_group_columns.append(alias)
+                else:
+                    materialized_group_columns.append(item)
+            group_columns_expressions = materialized_group_columns
+
+        groupby_columns = get_unique(
+            group_by_columns_names(data, group_columns_expressions)
+        )
         select_columns = convert_select_column_indices_to_name(
             data, criteria["COLUMNS"]
         )
