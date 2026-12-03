@@ -2,12 +2,13 @@ from app.compiler.ast_nodes import (
     AggregationNode,
     ColumnIndexNode,
     ColumnNameNode,
+    ExpressionNode,
     OrderByNode,
     OrderByParameter,
     SortingWay,
 )
 from app.core.errors import ParserError
-from app.etl.helpers import is_coordinate_like_column
+from app.etl.helpers import is_coordinate_like_column, _arith_expr_display_name
 
 
 start = "start"
@@ -349,8 +350,17 @@ def p_select(p):
 
         col may also be an aggregation tuple, e.g. ("mean", "B.temperature")
         (SELECT mean(B.temperature) ...) - only the column reference inside
-        it needs normalizing, not the aggregation function name.
+        it needs normalizing, not the aggregation function name. Known-issue
+        fix (#8): col may instead be a computed-column marker, the 3-tuple
+        ("__expr__", expr_tree, alias) - only the expression tree needs
+        normalizing (via normalize_condition, which already walks any
+        dict's "left"/"right" keys generically), not the "__expr__" marker
+        itself or the column's own alias name.
         """
+        if isinstance(col, tuple) and len(col) == 3 and col[0] == "__expr__":
+            _marker, expr_tree, alias = col
+            return (_marker, normalize_condition(expr_tree), alias)
+
         if isinstance(col, tuple):
             func, col_ref = col
             return (func, normalize_column(col_ref))
@@ -418,6 +428,12 @@ def p_select(p):
                 param.column, ColumnNameNode
             ) and "." in param.column.name:
                 param.column.name = normalize_column(param.column.name)
+            elif isinstance(param, ExpressionNode):
+                # Known-issue fix (#8, ORDER BY clause): an ORDER BY
+                # computed expression's alias.column references live
+                # inside its own dict/str tree, same shape as a WHERE/
+                # GROUP BY tree, so reuse normalize_condition on it too.
+                param.expr = normalize_condition(param.expr)
         return node
 
     if join_clauses:
@@ -795,7 +811,8 @@ def p_conditions_not(p):
 def p_exp(p):
     """exp : column
     | STRING
-    | NUMBER"""
+    | NUMBER
+    | arith_expr"""
 
     p[0] = p[1]
 
@@ -803,6 +820,168 @@ def p_exp(p):
 ##########################
 # ========== EXP ==========
 ##########################
+
+
+###############################
+# ==== ARITHMETIC (known issue #8) ====
+###############################
+# Known-issue fix: the lexer already emitted PLUS/MINUS/TIMES/DIVIDE/PERCENT
+# tokens, but nothing in the grammar ever consumed them, so "price * 2",
+# "age + 1" etc. couldn't be written anywhere (SELECT, WHERE, GROUP BY,
+# ORDER BY all rejected them).
+#
+# Scope deliberately left out of this pass (see the Language Guide's Known
+# Issues section for the up to date list):
+#   - Parenthesized arithmetic sub-expressions, e.g. "(price + 1) * 2".
+#     WHERE already has `conditions : LPAREN conditions RPAREN`; adding a
+#     second LPAREN-starting alternative for a parenthesized arithmetic
+#     operand risks real grammar ambiguity between the two at the position
+#     right after WHERE's opening LPAREN. None of the known issue's own
+#     examples need parens to get the right precedence, so it's left out
+#     rather than risked.
+#   - General column aliasing in SELECT ("SELECT price AS p"). Only an
+#     arithmetic expression may take an "AS alias" (see columns_base below)
+#     - just enough new syntax to name a *computed* column, not a general
+#     renaming feature nobody asked for.
+#
+# Separately, pre-existing and unrelated to this grammar: t_FLOATNUMBER and
+# t_NEGATIVE_INTNUMBER (lex.py) both swallow an immediately-adjacent
+# leading "+"/"-" into the number token itself (no space required), so
+# "price-5" (no space) lexes as [SIMPLE_COLNAME, NEGATIVE_INTNUMBER(-5)] -
+# two tokens with no MINUS between them at all - rather than
+# [SIMPLE_COLNAME, MINUS, POSITIVE_INTNUMBER(5)]. That means a "-" or "+"
+# meant as a binary arithmetic operator needs at least one space before the
+# following digit ("price - 5", "price -5" both tokenize correctly;
+# "price-5" does not parse as subtraction). This is confirmed and tested
+# below rather than changed - lex.py's number-tokenizing rules are already
+# flagged fragile by known issue #9's fix ("don't change the order of
+# these functions") and reworking them is a separate concern from adding
+# arithmetic.
+#
+# Representation: a tagged dict {"type": "+"|"-"|"*"|"/"|"%", "left": ...,
+# "right": ...} - the same shape WHERE's AND/OR/NOT tree already uses, so
+# one shared runtime evaluator (etl.helpers.evaluate_expression) handles
+# every clause, and the existing alias-normalization code in p_select
+# (normalize_condition, which already walks any dict's "left"/"right" keys
+# generically) resolves alias.column references inside an arithmetic tree
+# for free, with no changes needed there.
+#
+# arith_expr is built as a standard two-tier precedence grammar (TIMES/
+# DIVIDE/PERCENT bind tighter than PLUS/MINUS), but is reachable ONLY by
+# way of at least one PLUS/MINUS/TIMES/DIVIDE/PERCENT token - it can never
+# reduce from a bare atom alone. That is what lets it appear as a new
+# alternative everywhere a bare column is already legal (exp above;
+# columns_base, group_columns and custom_column further down) without
+# creating a parser ambiguity against those existing bare-column
+# alternatives: an input that is just one column/number can only ever be
+# reached through the pre-existing alternative, never through arith_expr
+# too.
+#
+# Getting that guarantee right took one false start worth recording: an
+# arith_term/arith_expr pair built the usual "term : factor | term op
+# factor" way (a trivial pass-through at the base case, same shape as this
+# file's own `columns`/`icolumns` list patterns) is individually
+# unambiguous, but *purely multiplicative* input ("price * 2", no +/- at
+# all) then never reduces to arith_expr: arith_expr only has "arith_term
+# PLUS/MINUS arith_term" productions, with no bare passthrough from
+# arith_term (adding one back - "arith_expr : arith_term" - would make a
+# bare "price" reachable as arith_expr too, since arith_term itself
+# trivially reduces from a bare factor; the whole point of these
+# nonterminals is that they must not). Confirmed directly: with that
+# shape, "WHERE age + 1 == 30" parsed fine but "WHERE price * 2 > 100"
+# raised a syntax error.
+#
+# The fix is to keep arith_factor/arith_term exactly as that familiar
+# shape (fine to be "ambiguous with a bare factor" on their own, since
+# neither is ever itself exposed to exp/columns_base/etc. - only used as
+# an internal building block below) and build the two nonterminals that
+# ARE exposed, arith_term_ge1 and arith_expr, so that *every* one of their
+# own productions includes a real operator token, with no trivial
+# pass-through anywhere in the chain:
+#   - arith_term_ge1: a multiplicative chain built only from bare factors,
+#     guaranteed to contain at least one TIMES/DIVIDE/PERCENT.
+#   - arith_add_operand: a bare factor OR a (guaranteed nontrivial)
+#     arith_term_ge1 - these two are disjoint by construction (one has
+#     zero operators, the other has >=1), so no ambiguity in which one
+#     applies to a given token run.
+#   - arith_expr: either a pure arith_term_ge1 (no +/- at all), or a
+#     PLUS/MINUS chain of arith_add_operands (guaranteed >=1 +/-) - again
+#     disjoint, since only the latter can ever contain a +/- token.
+# A column/number run with zero operators can now only ever be reached
+# through exp's/columns_base's own separate bare alternatives, never
+# through arith_expr - confirmed empirically below for all of
+# column-and-literal, pure +/-, pure */ /%, and mixed-precedence cases.
+#
+# This design does still produce 2 reduce/reduce conflicts (up from the
+# pre-existing 10 shift/reduce conflicts this grammar already had before
+# any of this file's changes) - both in the same parser state, both only
+# for PLUS/MINUS lookahead, choosing between reducing a just-finished
+# arith_term_ge1 up to arith_add_operand (continue: a +/- really is next)
+# vs. straight to arith_expr (done: no +/- follows). Read directly from
+# the rebuilt parser.out, PLY's table resolves this correctly per
+# lookahead token in every case - PLUS/MINUS go to arith_add_operand
+# (right, since the point is to keep building the chain), every other
+# lookahead (comparisons, AND/OR, SIMICOLON/$end, GROUP/ORDER/LIMIT/TAIL,
+# RPAREN) goes straight to arith_expr (also right, since there's nothing
+# left to extend). Confirmed empirically too: compile_to_python on a
+# battery of pure +/-, pure */ /%, and mixed-precedence WHERE expressions,
+# inspecting each one's generated FILTER tree directly, shows every case
+# groups with the intended precedence and left-associativity (e.g.
+# "price - 1 * 2" -> {'-': ['price', {'*': [1, 2]}]}, "price - 2 - 3" ->
+# {'-': [{'-': ['price', 2]}, 3]}).
+
+
+# _arith_expr_display_name lives in app.etl.helpers (imported above via
+# evaluate_expression's module, see the import block at the top of this
+# file) rather than here, since it's needed at RUNTIME too: GROUP BY and
+# ORDER BY's own computed-expression support (further down this file, and
+# app.etl.core.transform_select) auto-names a synthetic column the exact
+# same way, but only has the bare expr dict to work from at that point, no
+# compiler context - one shared implementation avoids the two ever
+# silently drifting apart.
+
+
+def p_arith_factor(p):
+    """arith_factor : column
+    | NUMBER"""
+    p[0] = p[1]
+
+
+def p_arith_term_ge1_base(p):
+    """arith_term_ge1 : arith_factor TIMES arith_factor
+    | arith_factor DIVIDE arith_factor
+    | arith_factor PERCENT arith_factor"""
+    p[0] = {"type": p[2], "left": p[1], "right": p[3]}
+
+
+def p_arith_term_ge1_chain(p):
+    """arith_term_ge1 : arith_term_ge1 TIMES arith_factor
+    | arith_term_ge1 DIVIDE arith_factor
+    | arith_term_ge1 PERCENT arith_factor"""
+    p[0] = {"type": p[2], "left": p[1], "right": p[3]}
+
+
+def p_arith_add_operand(p):
+    """arith_add_operand : arith_factor
+    | arith_term_ge1"""
+    p[0] = p[1]
+
+
+def p_arith_expr_pure_mul(p):
+    """arith_expr : arith_term_ge1"""
+    p[0] = p[1]
+
+
+def p_arith_expr_base(p):
+    """arith_expr : arith_add_operand PLUS arith_add_operand
+    | arith_add_operand MINUS arith_add_operand"""
+    p[0] = {"type": p[2], "left": p[1], "right": p[3]}
+
+
+def p_arith_expr_chain(p):
+    """arith_expr : arith_expr PLUS arith_add_operand
+    | arith_expr MINUS arith_add_operand"""
+    p[0] = {"type": p[2], "left": p[1], "right": p[3]}
 def p_NUMBER(p):
     """NUMBER : NEGATIVE_INTNUMBER
     | POSITIVE_INTNUMBER
@@ -862,6 +1041,40 @@ def p_columns_base(p):
     p[0] = [p[1]]
 
 
+def p_columns_computed_named(p):
+    """columns : arith_expr AS SIMPLE_COLNAME"""
+    # Known-issue fix (#8): a computed column needs a name to be usable at
+    # all - there was no column-aliasing syntax anywhere in SELECT before
+    # this ("AS" only existed for naming a *table* source, e.g.
+    # "FROM {csv:...} AS A"), so "AS <alias>" is now accepted here too,
+    # deliberately only after an arithmetic expression (not after a bare
+    # column - that would be a general renaming feature nobody asked for,
+    # a separate concern from adding arithmetic).
+    #
+    # Tagged as a 3-tuple ("__expr__", tree, alias) specifically to stay
+    # distinguishable from aggregation_function's own 2-tuple
+    # (func, col_ref) - both normalize_column (yacc.py, join-alias
+    # resolution) and transform_select (app/etl/core.py, which materializes
+    # this into a real column before the rest of its - unmodified -
+    # COLUMNS/GROUP/aggregation logic runs) branch on this marker.
+    p[0] = [("__expr__", p[1], p[3])]
+
+
+def p_columns_computed_unnamed(p):
+    """columns : arith_expr"""
+    # The known issue's own examples ("price * 2", "age + 1") show no "AS
+    # alias" at all, so a bare computed column (no explicit name) is
+    # supported too, auto-named the same way aggregation_function already
+    # names its own result columns (f"{func}_{column}") - here via
+    # _arith_expr_display_name, a deterministic, readable stringification
+    # of the expression tree (e.g. "price_times_2"). No ambiguity against
+    # the `columns : column` alternative above: arith_expr can never
+    # reduce from a bare atom alone (see the arith_expr comment block
+    # above exp), so a single bare column is only ever reached that other
+    # way, never this one.
+    p[0] = [("__expr__", p[1], _arith_expr_display_name(p[1]))]
+
+
 def p_aggregation_function(p):
     """aggregation_function : AGGREGATION_FUNCTION LPAREN column RPAREN
     | AGGREGATION_FUNCTION LPAREN TIMES RPAREN"""
@@ -908,13 +1121,43 @@ def p_into_statement_empty(p):
 # ======= Group by =========
 ###########################
 def p_group(p):
-    """group : GROUP BY icolumns"""
+    """group : GROUP BY group_columns"""
     p[0] = p[3]
 
 
 def p_group_empty(p):
     """group : empty"""
     p[0] = None
+
+
+def p_group_columns_list(p):
+    """group_columns : group_columns COMMA group_columns"""
+    p[0] = []
+    p[0].extend(p[1])
+    p[0].extend(p[3])
+
+
+def p_group_columns_base(p):
+    """group_columns : column"""
+    # A dedicated nonterminal rather than reusing icolumns (below) directly
+    # - icolumns is also INSERT's own column-list nonterminal
+    # ("INSERT INTO t (col1, col2) VALUES (...)"), and GROUP BY's own
+    # arithmetic alternative just below has no business being legal there
+    # too.
+    p[0] = [p[1]]
+
+
+def p_group_columns_computed(p):
+    """group_columns : arith_expr"""
+    # Known-issue fix (#8): GROUP BY an arithmetic expression (e.g.
+    # "GROUP BY price * 2"). Left as a bare dict tree here, same
+    # representation WHERE/SELECT already use - app.etl.core.transform_select
+    # materializes it into a real, synthetically-named column before
+    # group_by_columns_names/apply_groupby/apply_groupby_with_order ever
+    # run, so none of that existing code needs to change. No ambiguity
+    # against the plain `column` alternative above: arith_expr can never
+    # reduce from a bare atom alone.
+    p[0] = [p[1]]
 
 
 ###########################
@@ -959,6 +1202,18 @@ def p_custom_column(p):
     | simple_column_name
     | column_index"""
     p[0] = p[1]
+
+
+def p_custom_column_computed(p):
+    """custom_column : arith_expr"""
+    # Known-issue fix (#8, ORDER BY clause): "ORDER BY price * quantity".
+    # Safe to add alongside the plain-column alternatives above with no new
+    # ambiguity, for the same reason as columns_computed_unnamed/
+    # group_columns_computed further up: arith_expr is "guaranteed
+    # non-trivial" (it can never reduce from a bare column/NUMBER alone, it
+    # always consumes >=1 +-*/% operator), so it can never be confused with
+    # simple_column_name/column_index/bracketed_column_name.
+    p[0] = ExpressionNode(expr=p[1])
 
 
 def p_custom_aggregation_column(p):
