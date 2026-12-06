@@ -9,6 +9,8 @@ import customtkinter as ctk
 from typing import List, Callable, Optional
 from dataclasses import dataclass
 
+from app.etl.autoComplete.suggestion_colors import SUGGESTION_TYPE_COLORS
+
 
 @dataclass
 class SuggestionItem:
@@ -22,21 +24,10 @@ class SuggestionItem:
 
 class AutocompletePopup(ctk.CTkToplevel):
     """Popup window that displays autocomplete suggestions"""
-    
-    # Type colors for different suggestion types
-    TYPE_COLORS = {
-        'keyword': '#569CD6',      # Blue
-        'column': '#9CDCFE',       # Light blue
-        'function': '#DCDCAA',     # Yellow
-        'datasource': '#4EC9B0',   # Cyan
-        'wildcard': '#CE9178',     # Orange
-        'location': '#C586C0',     # Purple
-        'dataset': '#4EC9B0',      # Cyan
-        'date': '#CE9178',         # Orange
-        'coordinate': '#B5CEA8',   # Green
-        'scale': '#B5CEA8',        # Green
-        'syntax': '#D4D4D4',       # Gray
-    }
+
+    # Type colors for different suggestion types (shared registry - see
+    # suggestion_colors.py; code-quality scan, item 2/12)
+    TYPE_COLORS = SUGGESTION_TYPE_COLORS
     
     def __init__(
         self, 
