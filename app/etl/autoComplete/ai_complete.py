@@ -11,6 +11,8 @@ import customtkinter as ctk
 from typing import List
 import re
 
+from app.etl.autoComplete.suggestion_colors import SUGGESTION_TYPE_COLORS
+
 
 class AIAutocompleteSuggestion:
     """Represents an AI autocomplete suggestion"""
@@ -430,11 +432,8 @@ class AIAutocompleteEngine:
 class AIAutocompletePopup(ctk.CTkToplevel):
     """Popup for AI autocomplete suggestions"""
     
-    TYPE_COLORS = {
-        'Command': '#569CD6', 'Measurement': '#9CDCFE', 'Dataset': '#4EC9B0',
-        'Location': '#C586C0', 'Time': '#CE9178', 'Resolution': '#B5CEA8',
-        'Coordinate': '#DCDCAA', 'Operation': '#D4D4D4', 'Phrase': '#808080',
-    }
+    # Shared registry - see suggestion_colors.py (code-quality scan, item 2/12)
+    TYPE_COLORS = SUGGESTION_TYPE_COLORS
     
     def __init__(self, parent, suggestions: List[AIAutocompleteSuggestion], 
                  on_select, x: int, y: int):
