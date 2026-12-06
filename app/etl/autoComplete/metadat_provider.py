@@ -3,10 +3,9 @@ Enhanced Metadata Provider with ALL datasets and comprehensive attribute support
 Order: {location|start_date|end_date|longitude|latitude|scale|dataset}
 """
 
-from typing import List, Dict, Optional, Set, Tuple
+from typing import List, Dict, Optional, Set
 import re
 import pandas as pd
-from pathlib import Path
 
 
 class MetadataProvider:
@@ -306,33 +305,6 @@ class MetadataProvider:
             return None
         
         return None
-    
-    def get_datasource_context(self, query_text: str) -> Tuple[str, int]:
-        """
-        Determine what part of the datasource string we're in
-        ORDER: {location|start_date|end_date|longitude|latitude|scale|dataset}
-        """
-        pattern = r'\{([^}]*?)$'
-        match = re.search(pattern, query_text)
-        
-        if not match:
-            return ('none', 0)
-        
-        content = match.group(1)
-        parts = content.split('|')
-        position = len(parts)
-        
-        context_map = {
-            1: 'location',      # {project-name
-            2: 'start_date',    # {project-name|start
-            3: 'end_date',      # {project-name|start|end
-            4: 'longitude',     # {project-name|start|end|lon
-            5: 'latitude',      # {project-name|start|end|lon|lat
-            6: 'scale',         # {project-name|start|end|lon|lat|scale
-            7: 'dataset'        # {project-name|start|end|lon|lat|scale|DATASET
-        }
-        
-        return (context_map.get(position, 'none'), position)
     
     def get_columns(self, query_text: str) -> List[str]:
         """Get available columns based on current query context"""

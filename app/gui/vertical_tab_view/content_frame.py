@@ -304,59 +304,6 @@ class TabContent(ctk.CTkFrame):
         self.error_section.pack(fill="x", pady=5, padx=10)
         self.error_section.pack_propagate(False)
 
-    def _extract_gee_metadata_area(self, sql_query: str):
-        """
-        (Unused draft) Extract Google Earth Engine metadata from SQL query.
-        Handles both circle and AREA formats.
-        """
-        try:
-            # Check for AREA format first
-            area_pattern = r'\{gee:([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|AREA\(\((.+?)\)\)\}'
-            area_match = re.search(area_pattern, sql_query)
-
-            if area_match:
-                # Parse coordinates from AREA
-                coord_str = area_match.group(5)
-                pairs = re.findall(r'([\d.+-]+)\s*,\s*([\d.+-]+)', coord_str)
-                coords = [[float(lon), float(lat)] for lon, lat in pairs]
-
-                # Calculate center point from polygon
-                center_lon = sum(c[0] for c in coords) / len(coords)
-                center_lat = sum(c[1] for c in coords) / len(coords)
-
-                return {
-                    'project': area_match.group(1),
-                    'dataset': area_match.group(2),
-                    'start_date': area_match.group(3),
-                    'end_date': area_match.group(4),
-                    'longitude': center_lon,
-                    'latitude': center_lat,
-                    'scale': 1000,
-                    'is_area': True,
-                    'coordinates': coords
-                }
-
-            # Old circle format
-            circle_pattern = r'\{gee:([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^}]+)\}'
-            match = re.search(circle_pattern, sql_query)
-
-            if match:
-                return {
-                    'project': match.group(1),
-                    'dataset': match.group(2),
-                    'start_date': match.group(3),
-                    'end_date': match.group(4),
-                    'longitude': float(match.group(5)),
-                    'latitude': float(match.group(6)),
-                    'scale': float(match.group(7)),
-                    'is_area': False
-                }
-
-            return None
-        except Exception as e:
-            print(f"Error extracting GEE metadata: {e}")
-            return None
-
     def extract_gee_metadata(self, sql: str):
         if not sql:
             return None

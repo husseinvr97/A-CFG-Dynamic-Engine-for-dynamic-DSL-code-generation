@@ -639,22 +639,3 @@ def apply_order_by_without_groupby(data: pd.DataFrame, order_by_node: OrderByNod
         raise Exception("there are duplicate columns in order by")
     data = data.sort_values(order_columns, ascending=order_ways_boolean)
     return data
-
-
-# def __get_source_type(data_source:str) -> str:
-#     if data_source == 'CONSOLE':
-#         return 'CONSOL'
-#     elif re.search(r'.*\.csv(\.zip)?', data_source):
-#         return 'CSV'
-#     elif re.search(r'.*\.db/\w+', data_source):
-#         return 'SQLITE'
-#     elif re.search(r'Data Source.*', data_source):
-#         return 'MSSQL'
-#     elif re.search(r'.*\.html', data_source):
-#         return 'HTML'
-#     elif re.search(r'.*\.json', data_source):
-#         return 'JSON'
-#     elif re.search(r'.*\.xml', data_source):
-#         return 'XML'
-#     elif re.search( r'(.+\.xlsx)| (.+\.xls) | (.+\.xlsm)| (.+\.xlsb)| (.+\.odf)| (.+\.ods)| (.+\.odt)', data_source):
-#         return 'EXCEL'
