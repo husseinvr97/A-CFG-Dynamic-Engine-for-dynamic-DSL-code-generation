@@ -156,12 +156,8 @@ class TabContent(ctk.CTkFrame):
         self.sql_textbox = ctk.CTkTextbox(
             self, fg_color=("#ffffff", "#1e1e1e"), font=("Consolas", 24)
         )
-        self.sql_textbox.bind(
-            "<KeyRelease>",
-            lambda _: Colorizer.highlight_syntax(
-                self.sql_textbox, self.sql_textbox_theme
-            ),
-        )
+        self._syntax_highlight_after_id = None
+        self.sql_textbox.bind("<KeyRelease>", self._on_sql_textbox_key_release)
 
         # Satellite selector frame
         self.satellite_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -533,6 +529,21 @@ class TabContent(ctk.CTkFrame):
 
         # Show confirmation message with the file path
         messagebox.showinfo("Query Saved", f"Query saved successfully to:\n{file_path}")
+
+    def _on_sql_textbox_key_release(self, _event) -> None:
+        """Debounce syntax highlighting to keep the editor responsive while
+        typing, instead of re-running the full regex-based highlight pass on
+        every keystroke (same 75ms pattern as AutocompleteTextbox in
+        autocomplete_widget.py; code-quality scan, item 3/12)."""
+        if self._syntax_highlight_after_id:
+            self.sql_textbox.after_cancel(self._syntax_highlight_after_id)
+        self._syntax_highlight_after_id = self.sql_textbox.after(
+            75, self._apply_syntax_highlight
+        )
+
+    def _apply_syntax_highlight(self) -> None:
+        self._syntax_highlight_after_id = None
+        Colorizer.highlight_syntax(self.sql_textbox, self.sql_textbox_theme)
 
     def change_sql_textbox_theme(self, theme: str) -> None:
         self.sql_textbox_theme = theme

@@ -535,7 +535,8 @@ class AIAutocompleteTextbox:
         self.textbox = textbox
         self.engine = AIAutocompleteEngine()
         self.popup = None
-        
+        self._autocomplete_after_id = None
+
         self.textbox.bind('<KeyRelease>', self._on_key_release)
         self.textbox.bind('<Control-space>', self._on_ctrl_space)
         self.textbox.bind('<Escape>', self._on_escape)
@@ -547,7 +548,7 @@ class AIAutocompleteTextbox:
     def _on_key_release(self, event):
         if event.keysym in ['Up', 'Down', 'Left', 'Right', 'Return', 'Escape', 'Tab']:
             return
-        self._show_autocomplete()
+        self._schedule_autocomplete()
     
     def _on_ctrl_space(self, event):
         self._show_autocomplete()
@@ -579,18 +580,27 @@ class AIAutocompleteTextbox:
             self.popup.select_current()
             return "break"
     
+    def _schedule_autocomplete(self):
+        """Debounce autocomplete to keep popup responsive (same 75ms pattern
+        as AutocompleteTextbox in autocomplete_widget.py; code-quality scan,
+        item 3/12)."""
+        if self._autocomplete_after_id:
+            self.textbox.after_cancel(self._autocomplete_after_id)
+        self._autocomplete_after_id = self.textbox.after(75, self._show_autocomplete)
+
     def _show_autocomplete(self):
+        self._autocomplete_after_id = None
         if self.popup:
             self.popup.destroy()
             self.popup = None
-        
+
         cursor_index = self.textbox.index("insert")
         row, col = map(int, cursor_index.split('.'))
-        
+
         all_text = self.textbox.get("1.0", "end-1c")
         lines = all_text.split('\n')
         cursor_pos = sum(len(line) + 1 for line in lines[:row-1]) + col
-        
+
         suggestions = self.engine.get_suggestions(all_text, cursor_pos)
         
         if not suggestions:
