@@ -15,9 +15,11 @@ try:
 except ImportError:
     GEEQueryAssistant = None
 
-from typing import Any, Tuple
+from typing import Any
 import customtkinter as ctk
 import re
+
+from app.gui.base_frame import BaseFrame
 
 
 from app.core.result_monad import Success
@@ -113,34 +115,9 @@ def _fmt_coord(value):
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
-class TabContent(ctk.CTkFrame):
-    def __init__(
-        self,
-        master: Any,
-        width: int = 200,
-        height: int = 200,
-        corner_radius: int | str | None = None,
-        border_width: int | str | None = None,
-        bg_color: str | Tuple[str] = "transparent",
-        fg_color: str | Tuple[str] | None = None,
-        border_color: str | Tuple[str] | None = None,
-        background_corner_colors: Tuple[str | Tuple[str]] | None = None,
-        overwrite_preferred_drawing_method: str | None = None,
-        **kwargs,
-    ):
-        super().__init__(
-            master,
-            width,
-            height,
-            corner_radius,
-            border_width,
-            bg_color,
-            fg_color,
-            border_color,
-            background_corner_colors,
-            overwrite_preferred_drawing_method,
-            **kwargs,
-        )
+class TabContent(BaseFrame):
+    def __init__(self, master: Any = None, **kwargs):
+        super().__init__(master, **kwargs)
         self.add_children_widget()
 
         self.sql_textbox_theme = ctk.get_appearance_mode().lower()

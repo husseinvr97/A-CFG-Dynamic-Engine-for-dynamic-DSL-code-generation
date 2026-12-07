@@ -1,6 +1,7 @@
-from typing import Any, Tuple
+from typing import Any
 import customtkinter as ctk
 
+from app.gui.base_frame import BaseFrame
 from app.gui.vertical_tab_view.content_frame import TabContent
 from app.gui.vertical_tab_view.tab_button import TabButton
 
@@ -10,34 +11,9 @@ ctk.set_appearance_mode("dark")  # Modes: "System" (default), "Dark", "Light"
 ctk.set_default_color_theme("blue")  # Themes: "blue" (default), "green", "dark-blue"
 
 
-class VerticalTabView(ctk.CTkFrame):
-    def __init__(
-        self,
-        master: Any,
-        width: int = 200,
-        height: int = 200,
-        corner_radius: int | str | None = None,
-        border_width: int | str | None = None,
-        bg_color: str | Tuple[str] = "transparent",
-        fg_color: str | Tuple[str] | None = None,
-        border_color: str | Tuple[str] | None = None,
-        background_corner_colors: Tuple[str | Tuple[str]] | None = None,
-        overwrite_preferred_drawing_method: str | None = None,
-        **kwargs,
-    ):
-        super().__init__(
-            master,
-            width,
-            height,
-            corner_radius,
-            border_width,
-            bg_color,
-            fg_color,
-            border_color,
-            background_corner_colors,
-            overwrite_preferred_drawing_method,
-            **kwargs,
-        )
+class VerticalTabView(BaseFrame):
+    def __init__(self, master: Any = None, **kwargs):
+        super().__init__(master, **kwargs)
 
         self.tabs_buttons = list[TabButton]()
         self.tabs_contents = list[TabContent]()
