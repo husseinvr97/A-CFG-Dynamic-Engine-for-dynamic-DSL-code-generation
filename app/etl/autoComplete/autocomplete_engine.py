@@ -3,6 +3,9 @@ from typing import List, Optional, Tuple
 from enum import Enum
 import re
 
+from app.compiler.lex import reserved as _lexer_reserved_words
+from app.compiler.lex import agg_functions as _lexer_agg_functions
+
 
 class AutocompleteContext(Enum):
     """Different contexts where autocomplete can occur"""
@@ -50,24 +53,20 @@ class AutocompleteResult:
 class AutocompleteEngine:
     """Enhanced autocomplete engine with comprehensive attribute support"""
     
-    # All SQL keywords
-    KEYWORDS = [
-        "SELECT", "DISTINCT", "FROM", "WHERE", "GROUP", "BY", 
-        "ORDER", "ASC", "DESC", "LIMIT", "TAIL", "INTO",
-        "INNER", "JOIN", "LEFT", "RIGHT", "OUTER", "FULL", 
-        "CROSS", "ON", "AND", "OR", "NOT", "LIKE", "IN",
-        "BETWEEN", "IS", "NULL", "AS", "UNION", "INTERSECT",
-        "EXCEPT", "HAVING", "EXISTS", "CASE", "WHEN", "THEN",
-        "ELSE", "END"
-    ]
-    
-    # Aggregation functions
-    AGG_FUNCTIONS = [
-        "sum", "mean", "median", "min", "max", "count", "nunique",
-        "std", "var", "first", "last", "prod", "sem", "size", 
-        "quantile", "avg", "mode", "skew", "kurt", "cumsum",
-        "cumprod", "cummin", "cummax"
-    ]
+    # Keywords and aggregation functions are derived directly from the
+    # compiler's own lexer (app/compiler/lex.py) instead of a hand-typed
+    # copy. That copy had already drifted from the real grammar: it was
+    # missing INSERT/VALUES/UPDATE/SET/DELETE (all real keywords the
+    # grammar accepts, never suggested), and it offered CROSS/IN/BETWEEN/
+    # IS/NULL/UNION/INTERSECT/EXCEPT/HAVING/EXISTS/CASE/WHEN/THEN/ELSE/END
+    # and the aggregate names avg/mode/skew/kurt/cumsum/cumprod/cummin/
+    # cummax - none of which this grammar's lexer actually recognizes, so
+    # accepting one of those suggestions produced a syntax error (code
+    # quality scan, item 5/12). Deriving from the lexer's own `reserved`/
+    # `agg_functions` lists means autocomplete can never drift out of sync
+    # with what the grammar accepts again.
+    KEYWORDS = list(_lexer_reserved_words)
+    AGG_FUNCTIONS = list(_lexer_agg_functions)
     
     # ALL Earth observation and climate attributes
     COMMON_ATTRIBUTES = [
@@ -475,7 +474,17 @@ class AutocompleteEngine:
                 columns = self.metadata_provider.get_columns(text_before_cursor)
                 suggestions.extend(self._create_column_suggestions(columns, partial_word))
             
+            # Candidate keywords that make sense inside a WHERE condition.
+            # Filtered against self.KEYWORDS (now grammar-derived - see the
+            # class-level comment above) rather than suggested unconditionally:
+            # IN/BETWEEN/IS/NULL aren't tokens this grammar's lexer
+            # recognizes, so they used to be suggested here even though
+            # accepting one produced a syntax error (code-quality scan,
+            # item 5/12). If the grammar ever adds support for one of
+            # them, it starts appearing here automatically.
             for kw in ['AND', 'OR', 'NOT', 'LIKE', 'IN', 'BETWEEN', 'IS', 'NULL']:
+                if kw not in self.KEYWORDS:
+                    continue
                 if self._fuzzy_match(kw, partial_word):
                     score = self._calculate_score(kw, partial_word)
                     suggestions.append(AutocompleteSuggestion(kw, kw, 'keyword', score=score))

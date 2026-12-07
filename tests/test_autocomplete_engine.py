@@ -412,3 +412,102 @@ def test_add_location_does_not_duplicate_existing_entry():
     before = len(provider.get_locations())
     provider.add_location("my-project")  # already in COMMON_LOCATIONS
     assert len(provider.get_locations()) == before
+
+
+# ---------------------------------------------------------------------------
+# AutocompleteEngine.KEYWORDS / AGG_FUNCTIONS stay in sync with the grammar
+# (code-quality scan, item 5/12 - these used to be a hand-typed copy that
+# had already drifted from app/compiler/lex.py's own `reserved` and
+# `agg_functions` lists)
+# ---------------------------------------------------------------------------
+
+from app.compiler.lex import agg_functions as _lexer_agg_functions
+from app.compiler.lex import reserved as _lexer_reserved_words
+
+
+def test_keywords_match_lexer_reserved_words_exactly():
+    assert set(AutocompleteEngine.KEYWORDS) == set(_lexer_reserved_words)
+
+
+def test_agg_functions_match_lexer_agg_functions_exactly():
+    assert set(AutocompleteEngine.AGG_FUNCTIONS) == set(_lexer_agg_functions)
+
+
+@pytest.mark.parametrize("real_keyword", ["INSERT", "VALUES", "UPDATE", "SET", "DELETE"])
+def test_keywords_includes_real_grammar_keywords_previously_missing(real_keyword):
+    # These are all keywords the grammar genuinely accepts (insert/update/
+    # delete statements) that the old hand-typed KEYWORDS list never
+    # suggested at all.
+    assert real_keyword in AutocompleteEngine.KEYWORDS
+
+
+@pytest.mark.parametrize(
+    "phantom_keyword",
+    [
+        "CROSS", "IN", "BETWEEN", "IS", "NULL", "UNION", "INTERSECT",
+        "EXCEPT", "HAVING", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+    ],
+)
+def test_keywords_excludes_unsupported_sql_standard_keywords(phantom_keyword):
+    # These used to be suggested by the old hand-typed KEYWORDS list even
+    # though this grammar's lexer has no rule for any of them - accepting
+    # one of these suggestions produced a syntax error.
+    assert phantom_keyword not in AutocompleteEngine.KEYWORDS
+
+
+@pytest.mark.parametrize(
+    "phantom_function",
+    ["avg", "mode", "skew", "kurt", "cumsum", "cumprod", "cummin", "cummax"],
+)
+def test_agg_functions_excludes_names_the_lexer_does_not_recognize(phantom_function):
+    # These used to be suggested by the old hand-typed AGG_FUNCTIONS list
+    # even though t_AGGREGATION_FUNCTION's regex never matches any of
+    # them - accepting one of these suggestions produced a syntax error.
+    assert phantom_function not in AutocompleteEngine.AGG_FUNCTIONS
+
+
+def test_keyword_suggestions_offer_a_previously_missing_real_keyword(engine):
+    suggestions = engine._create_keyword_suggestions("INS")
+    assert any(s.text == "INSERT" for s in suggestions)
+
+
+def test_function_suggestions_no_longer_offer_an_unsupported_aggregate(engine):
+    suggestions = engine._create_function_suggestions("av")
+    assert not any(s.text.startswith("avg") for s in suggestions)
+
+
+def _where_condition_keyword_suggestions(engine, partial: str) -> set:
+    # A trailing space with no typed character after WHERE falls back to
+    # the generic KEYWORD context (see test_determine_context_blank_after_
+    # keyword_falls_back_to_keyword above), not WHERE_CONDITION - so these
+    # helpers always type at least one character of the condition itself,
+    # matching the WHERE_CONDITION case already covered by
+    # test_determine_context ("...WHERE c" -> WHERE_CONDITION).
+    query = f"SELECT * FROM {{csv:a.csv}} AS A WHERE {partial}"
+    result = engine.get_suggestions(query, len(query))
+    assert result.context == AutocompleteContext.WHERE_CONDITION
+    return {s.text for s in result.suggestions if s.type == "keyword"}
+
+
+@pytest.mark.parametrize(
+    "partial, phantom_keyword",
+    [("i", "IN"), ("b", "BETWEEN"), ("is", "IS"), ("nu", "NULL")],
+)
+def test_where_condition_keywords_exclude_tokens_the_lexer_does_not_recognize(
+    engine, partial, phantom_keyword
+):
+    # This WHERE-condition-specific candidate list (separate from
+    # KEYWORDS/AGG_FUNCTIONS) used to suggest IN/BETWEEN/IS/NULL even
+    # though none of them are tokens this grammar's lexer recognizes -
+    # accepting one produced a syntax error (code-quality scan, item
+    # 5/12).
+    assert phantom_keyword not in _where_condition_keyword_suggestions(engine, partial)
+
+
+@pytest.mark.parametrize(
+    "partial, real_keyword", [("a", "AND"), ("o", "OR"), ("n", "NOT"), ("li", "LIKE")]
+)
+def test_where_condition_keywords_still_offer_real_logical_operators(
+    engine, partial, real_keyword
+):
+    assert real_keyword in _where_condition_keyword_suggestions(engine, partial)
