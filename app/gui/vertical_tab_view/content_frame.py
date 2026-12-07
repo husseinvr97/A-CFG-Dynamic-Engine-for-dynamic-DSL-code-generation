@@ -15,9 +15,11 @@ try:
 except ImportError:
     GEEQueryAssistant = None
 
-from typing import Any, Tuple
+from typing import Any
 import customtkinter as ctk
 import re
+
+from app.gui.base_frame import BaseFrame
 
 
 from app.core.result_monad import Success
@@ -113,34 +115,9 @@ def _fmt_coord(value):
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
-class TabContent(ctk.CTkFrame):
-    def __init__(
-        self,
-        master: Any,
-        width: int = 200,
-        height: int = 200,
-        corner_radius: int | str | None = None,
-        border_width: int | str | None = None,
-        bg_color: str | Tuple[str] = "transparent",
-        fg_color: str | Tuple[str] | None = None,
-        border_color: str | Tuple[str] | None = None,
-        background_corner_colors: Tuple[str | Tuple[str]] | None = None,
-        overwrite_preferred_drawing_method: str | None = None,
-        **kwargs,
-    ):
-        super().__init__(
-            master,
-            width,
-            height,
-            corner_radius,
-            border_width,
-            bg_color,
-            fg_color,
-            border_color,
-            background_corner_colors,
-            overwrite_preferred_drawing_method,
-            **kwargs,
-        )
+class TabContent(BaseFrame):
+    def __init__(self, master: Any = None, **kwargs):
+        super().__init__(master, **kwargs)
         self.add_children_widget()
 
         self.sql_textbox_theme = ctk.get_appearance_mode().lower()
@@ -156,12 +133,8 @@ class TabContent(ctk.CTkFrame):
         self.sql_textbox = ctk.CTkTextbox(
             self, fg_color=("#ffffff", "#1e1e1e"), font=("Consolas", 24)
         )
-        self.sql_textbox.bind(
-            "<KeyRelease>",
-            lambda _: Colorizer.highlight_syntax(
-                self.sql_textbox, self.sql_textbox_theme
-            ),
-        )
+        self._syntax_highlight_after_id = None
+        self.sql_textbox.bind("<KeyRelease>", self._on_sql_textbox_key_release)
 
         # Satellite selector frame
         self.satellite_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -533,6 +506,21 @@ class TabContent(ctk.CTkFrame):
 
         # Show confirmation message with the file path
         messagebox.showinfo("Query Saved", f"Query saved successfully to:\n{file_path}")
+
+    def _on_sql_textbox_key_release(self, _event) -> None:
+        """Debounce syntax highlighting to keep the editor responsive while
+        typing, instead of re-running the full regex-based highlight pass on
+        every keystroke (same 75ms pattern as AutocompleteTextbox in
+        autocomplete_widget.py; code-quality scan, item 3/12)."""
+        if self._syntax_highlight_after_id:
+            self.sql_textbox.after_cancel(self._syntax_highlight_after_id)
+        self._syntax_highlight_after_id = self.sql_textbox.after(
+            75, self._apply_syntax_highlight
+        )
+
+    def _apply_syntax_highlight(self) -> None:
+        self._syntax_highlight_after_id = None
+        Colorizer.highlight_syntax(self.sql_textbox, self.sql_textbox_theme)
 
     def change_sql_textbox_theme(self, theme: str) -> None:
         self.sql_textbox_theme = theme

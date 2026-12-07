@@ -6,39 +6,15 @@ import tkinter.simpledialog as simpledialog
 import customtkinter as ctk
 from pandas import DataFrame
 
+from app.gui.base_frame import BaseFrame
 from app.gui.results_frame.table_result_frame.table_widget import TableWidget
 from app.gui.results_frame.table_result_frame.visualization import visualize
 from app.gui.results_frame.table_result_frame.map_visualization import MapVisualizationWindow
 
 
-class TableResultFrame(ctk.CTkFrame):
-    def __init__(
-        self,
-        master: Any,
-        width: int = 200,
-        height: int = 200,
-        corner_radius: int | str | None = None,
-        border_width: int | str | None = None,
-        bg_color: str | Tuple[str, str] = "transparent",
-        fg_color: str | Tuple[str, str] | None = None,
-        border_color: str | Tuple[str, str] | None = None,
-        background_corner_colors: Tuple[str | Tuple[str, str]] | None = None,
-        overwrite_preferred_drawing_method: str | None = None,
-        **kwargs
-    ):
-        super().__init__(
-            master,
-            width,
-            height,
-            corner_radius,
-            border_width,
-            bg_color,
-            fg_color,
-            border_color,
-            background_corner_colors,
-            overwrite_preferred_drawing_method,
-            **kwargs
-        )
+class TableResultFrame(BaseFrame):
+    def __init__(self, master: Any = None, **kwargs):
+        super().__init__(master, **kwargs)
 
         self.label = ctk.CTkLabel(
             self,
