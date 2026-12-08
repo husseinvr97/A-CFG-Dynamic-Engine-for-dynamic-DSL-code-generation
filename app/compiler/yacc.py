@@ -41,12 +41,14 @@ precedence = (
 )
 
 
-# Coordinate-column detection (used to auto-apply JOIN tolerance) now lives
-# in app.etl.helpers as is_coordinate_like_column, shared with the runtime
-# join_multi/join_with_or helpers in app.etl.core, which need the exact same
-# decision for columns only known once a query actually runs. Kept under its
-# old private name here too, since every call site in this file already uses
-# it and a rename buys nothing.
+# Coordinate-column detection (used to auto-apply JOIN tolerance) lives in
+# app.core.query_utils as is_coordinate_like_column (code-quality scan, item
+# 6/12 moved it there from app.etl.helpers to break a circular import -
+# see that module's docstring), shared with the runtime join_multi/
+# join_with_or helpers in app.etl.helpers/app.etl.core, which need the exact
+# same decision for columns only known once a query actually runs. Kept
+# under its old private name here too, since every call site in this file
+# already uses it and a rename buys nothing.
 _is_coordinate_like_column = is_coordinate_like_column
 
 
@@ -931,14 +933,15 @@ def p_exp(p):
 # {'-': [{'-': ['price', 2]}, 3]}).
 
 
-# _arith_expr_display_name lives in app.etl.helpers (imported above via
-# evaluate_expression's module, see the import block at the top of this
-# file) rather than here, since it's needed at RUNTIME too: GROUP BY and
-# ORDER BY's own computed-expression support (further down this file, and
-# app.etl.core.transform_select) auto-names a synthetic column the exact
-# same way, but only has the bare expr dict to work from at that point, no
-# compiler context - one shared implementation avoids the two ever
-# silently drifting apart.
+# _arith_expr_display_name lives in app.core.query_utils (imported at the
+# top of this file; code-quality scan, item 6/12 moved it there from
+# app.etl.helpers to break a circular import - see that module's
+# docstring) rather than here, since it's needed at RUNTIME too: GROUP BY
+# and ORDER BY's own computed-expression support (further down this file,
+# and app.etl.core.transform_select) auto-names a synthetic column the
+# exact same way, but only has the bare expr dict to work from at that
+# point, no compiler context - one shared implementation avoids the two
+# ever silently drifting apart.
 
 
 def p_arith_factor(p):

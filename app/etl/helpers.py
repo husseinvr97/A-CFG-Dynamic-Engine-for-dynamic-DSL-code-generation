@@ -4,38 +4,20 @@ from typing import Any, Generic, Tuple, TypeVar
 
 from app.compiler.ast_nodes import *
 
-
-# Tokens (as whole, underscore/hyphen-delimited words) that mark a join
-# column as a geographic coordinate, for deciding whether to auto-apply the
-# small +/-0.0001 degree tolerance intended for GPS-precision mismatches
-# between data sources.
-#
-# Shared by the compiler (app.compiler.yacc, which decides this at compile
-# time for a query's primary JOIN column) and the runtime multi-column/
-# OR-join helpers below (join_multi / join_with_or, which need the same
-# decision for columns that are only known once a query actually runs).
-#
-# This used to be a bare substring check - `"x" in column_name.lower()` -
-# which fires on any column whose name merely *contains* the letter "x" or
-# "y" anywhere, not just real coordinate columns: ordinary numeric columns
-# like "salary", "tax_rate", "year", "index", or "max_score" all contain
-# "x" or "y" as a substring. That silently turned an exact-equality JOIN
-# on any such column into an approximate one - confirmed directly: joining
-# two tables `ON A.salary == B.salary` matched a row where the salaries
-# were 50000.00001 and 50000.00000 (not equal) as if they were, purely
-# because "salary" contains a "y".
-#
-# Splitting the column name into whole underscore/hyphen-delimited tokens
-# and checking for an exact token match avoids this: "coord_x" and "pos_y"
-# still match (their "x"/"y" token is a standalone word), while "salary",
-# "tax_rate", "year", "index", and "max_score" no longer do (none of them
-# contain "x" or "y" as a standalone token).
-_COORDINATE_TOKENS = {"lat", "latitude", "lon", "longitude", "x", "y"}
-
-
-def is_coordinate_like_column(column_name: str) -> bool:
-    tokens = column_name.lower().replace("-", "_").split("_")
-    return any(token in _COORDINATE_TOKENS for token in tokens)
+# is_coordinate_like_column and _arith_expr_display_name used to be defined
+# here, but app.compiler.yacc needs them too, and importing app.etl.helpers
+# from yacc.py (while this very module imports app.compiler.ast_nodes)
+# created a real package-level circular import - it only "worked" because
+# of an implicit, undocumented ordering dependency in app/__init__.py (see
+# app/core/query_utils.py's module docstring for the full explanation).
+# Both functions are pure string/dict logic with no dependency on
+# app.compiler.ast_nodes, so they now live in app.core.query_utils instead -
+# the same dependency-free home app.core.errors/result_monad already serve
+# as for both app.compiler and app.etl - and are re-exported here so every
+# existing caller of app.etl.helpers.is_coordinate_like_column /
+# app.etl.helpers._arith_expr_display_name keeps working unchanged
+# (code-quality scan, item 6/12).
+from app.core.query_utils import is_coordinate_like_column, _arith_expr_display_name
 
 
 def column_index_to_column_name(
@@ -100,42 +82,6 @@ def evaluate_expression(data: pd.DataFrame, expression: Any):
         return data[expression]
 
     return expression
-
-
-_ARITH_OP_WORDS = {
-    "+": "plus",
-    "-": "minus",
-    "*": "times",
-    "/": "div",
-    "%": "mod",
-}
-
-
-def _arith_expr_display_name(expr) -> str:
-    """Deterministic, readable auto-name for an unaliased computed column
-    (SELECT's "columns : arith_expr" and GROUP BY/ORDER BY's own computed
-    expressions), mirroring how aggregation_function's own result columns
-    are already auto-named (f"{func}_{column}"). "price * 2" ->
-    "price_times_2"; "price * quantity + 1" -> "price_times_quantity_plus_1".
-
-    Lives here (rather than in app.compiler.yacc, where it was first
-    written for SELECT's parse-time auto-naming) because it's needed at
-    RUNTIME too: GROUP BY and ORDER BY materialize their computed
-    expressions in app.etl.core.transform_select, which only has the bare
-    expr dict to work from at that point, no compiler context - one shared
-    implementation avoids the two ever silently drifting apart.
-    """
-    if isinstance(expr, dict):
-        left = _arith_expr_display_name(expr["left"])
-        right = _arith_expr_display_name(expr["right"])
-        return f"{left}_{_ARITH_OP_WORDS[expr['type']]}_{right}"
-    if isinstance(expr, str):
-        # A bare column name, a "[N]" positional index, or a quoted string
-        # literal - stringify whatever it is into something name-safe.
-        return expr.strip('"').strip("[]").replace(".", "_")
-    if isinstance(expr, float) and expr.is_integer():
-        return str(int(expr))
-    return str(expr).replace(".", "_").replace("-", "neg")
 
 
 def apply_filtering(data: pd.DataFrame, filters_expressions_tree: dict) -> pd.DataFrame:
