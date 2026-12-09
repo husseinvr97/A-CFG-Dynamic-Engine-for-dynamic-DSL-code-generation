@@ -1,5 +1,8 @@
+import logging
 from threading import Thread
 import cv2
+
+logger = logging.getLogger(__name__)
 
 
 class BirdDetector(Thread):
@@ -18,7 +21,7 @@ class BirdDetector(Thread):
     def run(self):
         try:
             frame = self.queue.get()
-            print("Detecting ...")
+            logger.debug("Detecting ...")
 
             while frame is not self.sentinel:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

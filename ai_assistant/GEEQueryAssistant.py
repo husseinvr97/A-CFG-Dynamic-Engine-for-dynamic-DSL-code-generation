@@ -1,7 +1,8 @@
+import logging
 import os
 import time
 import json
-from tqdm import tqdm 
+from tqdm import tqdm
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_openai import ChatOpenAI
@@ -12,6 +13,8 @@ from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
 
+logger = logging.getLogger(__name__)
+
 load_dotenv()
 # Also try loading from the directory of this script
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -19,8 +22,8 @@ env_path = os.path.join(script_dir, ".env")
 if os.path.exists(env_path):
     load_dotenv(env_path)
 
-print(f"DEBUG: NVIDIA_API_KEY present: {'NVIDIA_API_KEY' in os.environ}")
-print(f"DEBUG: HF_TOKEN present: {'HF_TOKEN' in os.environ}")
+logger.debug(f"NVIDIA_API_KEY present: {'NVIDIA_API_KEY' in os.environ}")
+logger.debug(f"HF_TOKEN present: {'HF_TOKEN' in os.environ}")
 
 
 class GEEQueryAssistant:
@@ -37,7 +40,7 @@ class GEEQueryAssistant:
         
         # Allow model selection via env var, default to Qwen 32B Coder
         model_name = os.environ.get("HF_MODEL", "Qwen/Qwen2.5-Coder-32B-Instruct")
-        print(f"DEBUG: Using HF Model: {model_name}")
+        logger.debug(f"Using HF model: {model_name}")
         
         self.llm = ChatOpenAI(
             model=model_name, 
@@ -56,11 +59,11 @@ class GEEQueryAssistant:
         # ADD THIS DEBUG LINE:
         try:
             count = self.vector_store._collection.count()
-            print(f"✅ VECTOR DB STATUS: Contains {count} documents.")
+            logger.info(f"Vector DB status: contains {count} documents.")
             if count == 0:
-                print("❌ CRITICAL WARNING: Database is empty! You must delete the folder and re-run.")
-        except Exception as e:
-            print(f"❌ DB CHECK FAILED: {e}")
+                logger.warning("Vector DB is empty! You must delete the folder and re-run.")
+        except Exception:
+            logger.exception("Vector DB status check failed")
     
     
     def _validate_db_compatibility(self):
@@ -69,11 +72,11 @@ class GEEQueryAssistant:
         because the vector dimensions (numbers) will be different.
         """
         if os.path.exists(self.persist_directory):
-            print(f"⚠ WARNING: Using '{self.persist_directory}'. If this DB was created with Nomic/Ollama, it will CRASH with NVIDIA.")
-            print("   -> Recommendation: Delete the './chroma_db' folder manually before running.")
-    
+            logger.warning(f"Using '{self.persist_directory}'. If this DB was created with Nomic/Ollama, it will crash with NVIDIA.")
+            logger.warning("Recommendation: delete the './chroma_db' folder manually before running.")
+
     def _initialize_vector_store(self, json_path):
-        print("Initializing vector store from JSON data...")
+        logger.info("Initializing vector store from JSON data...")
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
         
@@ -111,13 +114,13 @@ class GEEQueryAssistant:
                 "tags": tags,
                 "type": type
             }
-            print(f"Adding document for dataset: {title} (ID: {id})")
+            logger.debug(f"Adding document for dataset: {title} (ID: {id})")
             documents.append(Document(page_content=page_content, metadata=metadata))
-            
-            print(f"        ✔-> Document added for dataset: {title} (ID: {id})")
-        
+
+            logger.debug(f"Document added for dataset: {title} (ID: {id})")
+
         # --- ROBUST BATCH PROCESSING ---
-        print(f"🚀 Starting Batch Embedding for {len(documents)} documents...")
+        logger.info(f"Starting batch embedding for {len(documents)} documents...")
         
         vector_store = Chroma(
             embedding_function=self.embedding_model,
@@ -135,30 +138,30 @@ class GEEQueryAssistant:
             try:
                 # Attempt to embed
                 vector_store.add_documents(batch)
-                print(f"   ✔ Batch {current_batch_num}/{total_batches} embedded.")
-                
-            except Exception as e:
-                print(f"   ⚠️ Error on Batch {current_batch_num} (Size {len(batch)}): {e}")
-                print("   🔄 Splitting batch into smaller chunks to retry...")
-                
+                logger.info(f"Batch {current_batch_num}/{total_batches} embedded.")
+
+            except Exception:
+                logger.exception(f"Error on batch {current_batch_num} (size {len(batch)})")
+                logger.info("Splitting batch into smaller chunks to retry...")
+
                 # FALLBACK: If 10 fails, try doing them 1 by 1 (The "Nuclear" Option)
                 time.sleep(2)
                 for j, doc in enumerate(batch):
                     try:
                         vector_store.add_documents([doc])
-                        print(f"      ✔ Saved Item {j+1}/{len(batch)} (Rescue Mode)")
-                    except Exception as e2:
-                        print(f"      ❌ SKIPPING CORRUPT ITEM {j+1}: {doc.metadata.get('id')}")
-            
+                        logger.info(f"Saved item {j+1}/{len(batch)} (rescue mode)")
+                    except Exception:
+                        logger.exception(f"Skipping corrupt item {j+1}: {doc.metadata.get('id')}")
+
             # Tiny sleep to reset API limits
             time.sleep(0.5)
 
-        print("✔ Vector DB Creation Complete.")
+        logger.info("Vector DB creation complete.")
         return vector_store
 
     def _load_vector_store(self):
         if os.path.exists(self.persist_directory):
-            print("Loading existing vector store from disk...")
+            logger.info("Loading existing vector store from disk...")
             vector_store = Chroma(
                 persist_directory=self.persist_directory,
                 embedding_function=self.embedding_model
@@ -218,18 +221,18 @@ class GEEQueryAssistant:
             | StrOutputParser()
         )
 
-        print(f"DEBUG: Invoking RAG chain with query: {user_query}")
+        logger.debug(f"Invoking RAG chain with query: {user_query}")
         try:
             result = rag_chain.invoke(user_query).strip()
-            print(f"DEBUG: RAG chain result: {result}")
+            logger.debug(f"RAG chain result: {result}")
             return result
-            
+
         except Exception as e:
             error_str = str(e)
-            print(f"DEBUG: RAG chain failed: {error_str}")
+            logger.exception(f"RAG chain failed: {error_str}")
             if "403" in error_str or "Forbidden" in error_str:
-                print("\n❌ AUTHORIZATION ERROR: Your HF_TOKEN is invalid or does not have access to this model.")
-                print("   1. Check if your token is correct in .env")
-                print("   2. Ensure the token has 'Make calls to the serverless Inference API' permission.")
-                print("   3. Try a smaller model by setting HF_MODEL in .env (e.g., HF_MODEL=meta-llama/Meta-Llama-3-8B-Instruct)")
+                logger.error("Authorization error: your HF_TOKEN is invalid or does not have access to this model.")
+                logger.error("  1. Check if your token is correct in .env")
+                logger.error("  2. Ensure the token has 'Make calls to the serverless Inference API' permission.")
+                logger.error("  3. Try a smaller model by setting HF_MODEL in .env (e.g., HF_MODEL=meta-llama/Meta-Llama-3-8B-Instruct)")
             raise e
