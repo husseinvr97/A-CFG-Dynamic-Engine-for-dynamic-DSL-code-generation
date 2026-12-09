@@ -1,4 +1,5 @@
 from typing import Any, Tuple, Optional, Dict
+import logging
 import tkinter as tk
 import tkinter.filedialog as filedialog
 import tkinter.messagebox as messagebox
@@ -10,6 +11,8 @@ from app.gui.base_frame import BaseFrame
 from app.gui.results_frame.table_result_frame.table_widget import TableWidget
 from app.gui.results_frame.table_result_frame.visualization import visualize
 from app.gui.results_frame.table_result_frame.map_visualization import MapVisualizationWindow
+
+logger = logging.getLogger(__name__)
 
 
 class TableResultFrame(BaseFrame):
@@ -138,10 +141,10 @@ class TableResultFrame(BaseFrame):
             if isinstance(metadata, list):
                 dataset_names = ", ".join([m['dataset'] for m in metadata])
                 self.datasets_label.configure(text=f"Datasets: {dataset_names}")
-                print(f"DEBUG GEE DATASETS: {dataset_names}")
+                logger.debug(f"GEE datasets: {dataset_names}")
             else:
                 self.datasets_label.configure(text=f"Dataset: {metadata['dataset']}")
-                print(f"DEBUG GEE DATASET: {metadata['dataset']}")
+                logger.debug(f"GEE dataset: {metadata['dataset']}")
             
             # Show the map button
             self.map_button.pack(side="left", padx=5)

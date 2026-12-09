@@ -4,8 +4,11 @@ Order: {location|start_date|end_date|longitude|latitude|scale|dataset}
 """
 
 from typing import List, Dict, Optional, Set
+import logging
 import re
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 class MetadataProvider:
@@ -257,7 +260,7 @@ class MetadataProvider:
         """Register a datasource with its columns"""
         self.datasource_cache[datasource] = columns
         self.available_datasources.add(datasource)
-        print(f"[METADATA] Registered {datasource} with {len(columns)} columns")
+        logger.debug(f"Registered {datasource} with {len(columns)} columns")
     
     def load_datasource_from_file(self, datasource: str) -> Optional[List[str]]:
         """Load column information from a file datasource"""
@@ -300,38 +303,38 @@ class MetadataProvider:
                 self.register_datasource(datasource, columns)
                 return columns
         
-        except Exception as e:
-            print(f"[ERROR] Loading datasource {datasource}: {e}")
+        except Exception:
+            logger.exception(f"Loading datasource {datasource} failed")
             return None
         
         return None
     
     def get_columns(self, query_text: str) -> List[str]:
         """Get available columns based on current query context"""
-        print(f"[METADATA] get_columns() called")
-        
+        logger.debug("get_columns() called")
+
         columns = []
-        
+
         self._parse_query_for_tables(query_text)
-        
-        print(f"[METADATA] Found {len(self.table_aliases)} table aliases")
-        
+
+        logger.debug(f"Found {len(self.table_aliases)} table aliases")
+
         if not self.table_aliases:
-            print("[METADATA] No table aliases - returning ALL columns")
+            logger.debug("No table aliases - returning ALL columns")
             for datasource, cols in self.datasource_cache.items():
                 columns.extend(cols)
         else:
             for alias, datasource in self.table_aliases.items():
-                print(f"[METADATA] Alias '{alias}' -> '{datasource}'")
+                logger.debug(f"Alias '{alias}' -> '{datasource}'")
                 if datasource in self.datasource_cache:
                     columns.extend(self.datasource_cache[datasource])
                 else:
                     loaded_columns = self.load_datasource_from_file(datasource)
                     if loaded_columns:
                         columns.extend(loaded_columns)
-        
+
         unique_columns = list(set(columns))
-        print(f"[METADATA] Returning {len(unique_columns)} unique columns")
+        logger.debug(f"Returning {len(unique_columns)} unique columns")
         return unique_columns
     
     def get_qualified_columns(self, query_text: str) -> List[str]:
@@ -442,11 +445,11 @@ class MetadataProvider:
             
             if alias:
                 self.table_aliases[alias] = datasource
-                print(f"[METADATA] Found alias: {alias} -> {datasource}")
+                logger.debug(f"Found alias: {alias} -> {datasource}")
             else:
                 alias_name = datasource.split(':')[-1].split('/')[-1]
                 self.table_aliases[alias_name] = datasource
-                print(f"[METADATA] Generated alias: {alias_name} -> {datasource}")
+                logger.debug(f"Generated alias: {alias_name} -> {datasource}")
 
 
 class StaticMetadataProvider(MetadataProvider):

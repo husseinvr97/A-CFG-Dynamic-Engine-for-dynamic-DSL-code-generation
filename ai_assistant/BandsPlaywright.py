@@ -1,5 +1,9 @@
+import logging
 import time
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+
+logger = logging.getLogger(__name__)
+
 
 def scrape_band_info_robust(url):
     MAX_RETRIES = 2  
@@ -104,10 +108,10 @@ def scrape_band_info_robust(url):
                 context.close()
                 return attributes
 
-            except Exception as e:
-                
+            except Exception:
+
                 if attempt == MAX_RETRIES - 1:
-                    print(f"                ❌ Failed to scrape {url}: {e}")
+                    logger.error(f"Failed to scrape {url}", exc_info=True)
                 context.close()
                 time.sleep(1)
         

@@ -2,11 +2,14 @@ from app.compiler import parser, lexer
 
 # from returns.result import Success, Failure
 from typing import Union
+import logging
 import traceback
 from pandas import DataFrame
 
 from app.core.errors import LexerError, ParserError, PythonExecutionError
 from app.core.result_monad import Failure, Success
+
+logger = logging.getLogger(__name__)
 
 
 def compile_to_python(
@@ -154,8 +157,7 @@ def execute_python_code(
         return Success(exec_globals.get("transformed_data"))
 
     except Exception as ex:
-        print(ex)
-        print(traceback.format_exc())
+        logger.exception("Execution of generated Python code failed")
         return Failure(
             PythonExecutionError(
                 message=str(ex),

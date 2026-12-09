@@ -1,7 +1,11 @@
+import logging
+
 import customtkinter as ctk
 
 from app.gui.vertical_tab_view.vertical_tab_view import VerticalTabView
+from app.core.logging_config import configure_logging
 
+logger = logging.getLogger(__name__)
 
 # Initialize customtkinter
 ctk.set_appearance_mode("Light")  # Modes: "System" (default), "Dark", "Light"
@@ -72,7 +76,7 @@ class UICompiler(ctk.CTk):
                     )
                     self.iconbitmap(icon_path)
                 except Exception as e:
-                    print(f"Windows icon setting failed: {e}")
+                    logger.warning(f"Windows icon setting failed: {e}")
 
             # Linux-specific icon setting
             elif platform.system() == "Linux":
@@ -89,18 +93,18 @@ class UICompiler(ctk.CTk):
                     # Set window icon
                     self.wm_iconphoto(True, photo_icon)
                 except ImportError:
-                    print("PIL (Pillow) library is required for Linux icon setting. Install with 'pip install pillow'")
+                    logger.warning("PIL (Pillow) library is required for Linux icon setting. Install with 'pip install pillow'")
                 except FileNotFoundError:
-                    print(f"Icon file not found: {icon_path}")
+                    logger.warning(f"Icon file not found: {icon_path}")
                 except Exception as e:
-                    print(f"Linux icon setting failed: {e}")
+                    logger.warning(f"Linux icon setting failed: {e}")
 
             # macOS support
             elif platform.system() == "Darwin":
-                print("macOS icon setting not implemented")
+                logger.info("macOS icon setting not implemented")
 
-        except Exception as e:
-            print(f"Unexpected error in set_window_properties: {e}")
+        except Exception:
+            logger.exception("Unexpected error in set_window_properties")
 
     def add_tab(self):
         self.vertical_tab_view.add_tab()
@@ -116,5 +120,6 @@ class UICompiler(ctk.CTk):
 
 
 if __name__ == "__main__":
+    configure_logging()
     app = UICompiler()
     app.mainloop()

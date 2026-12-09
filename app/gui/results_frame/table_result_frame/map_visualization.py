@@ -3,6 +3,8 @@ Google Earth Engine Map Visualization - Embedded Version
 Uses existing table data for consistency, embedded map viewer, OpenStreetMap default.
 """
 
+import logging
+
 import customtkinter as ctk
 import tkinter as tk
 from tkinter import messagebox
@@ -15,6 +17,8 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 import webbrowser
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddedMapFrame(ctk.CTkFrame):
@@ -179,7 +183,7 @@ class MapVisualizationWindow(ctk.CTkToplevel):
                 self.current_date = self.available_dates[len(self.available_dates) // 2]
             
         except Exception as e:
-            print(f"Error initializing: {e}")
+            logger.exception("Error initializing map visualization data")
             messagebox.showerror("Initialization Error", str(e))
     
     def create_widgets(self):
@@ -405,8 +409,8 @@ class MapVisualizationWindow(ctk.CTkToplevel):
                     return self.data.iloc[idx]
             
             return None
-        except Exception as e:
-            print(f"Error getting row data: {e}")
+        except Exception:
+            logger.exception("Error getting row data")
             return None
     
     def generate_heatmap_data(self) -> List[Tuple[float, float, float]]:
@@ -610,10 +614,8 @@ class MapVisualizationWindow(ctk.CTkToplevel):
             # Load in embedded viewer
             self.map_viewer.load_html(self.map_file_path)
             
-        except Exception as e:
-            print(f"Error generating map: {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception:
+            logger.exception("Error generating map")
             raise
     
     def destroy(self):

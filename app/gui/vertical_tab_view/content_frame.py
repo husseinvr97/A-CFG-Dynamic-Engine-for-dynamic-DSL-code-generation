@@ -1,9 +1,12 @@
 import sqlparse
+import logging
 import os
 import sys
 import threading
 import re
 import datetime
+
+logger = logging.getLogger(__name__)
 
 
 # Add AI Assistant to path. This is optional: the ai_assistant package pulls
@@ -303,8 +306,8 @@ class TabContent(BaseFrame):
                     "scale": float(match[6]),
                 })
             return datasets if datasets else None
-        except Exception as e:
-            print(f"Error extracting GEE metadata: {e}")
+        except Exception:
+            logger.exception("Error extracting GEE metadata")
             return None
 
     def execute_python(self):
