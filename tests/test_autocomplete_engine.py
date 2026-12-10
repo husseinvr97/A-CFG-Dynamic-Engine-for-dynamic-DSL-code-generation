@@ -511,3 +511,100 @@ def test_where_condition_keywords_still_offer_real_logical_operators(
     engine, partial, real_keyword
 ):
     assert real_keyword in _where_condition_keyword_suggestions(engine, partial)
+
+
+# ---------------------------------------------------------------------------
+# AutocompleteEngine._get_suggestions_for_context dispatch (code-quality
+# scan, item 8/12: this used to be one 257-line if/elif chain building each
+# context's suggestions inline; every branch is now its own named
+# _suggestions_for_<context>() method, with _get_suggestions_for_context
+# just dispatching to the right one and keeping the shared final sort).
+# ---------------------------------------------------------------------------
+
+# Every context the old if/elif chain actually produced suggestions for.
+# TABLE_ALIAS was never one of its branches - falling through to the empty
+# `suggestions = []` - and still isn't, so it's the one enum member
+# deliberately left out of both dispatch tables.
+_DISPATCHED_CONTEXTS = [
+    c for c in AutocompleteContext if c is not AutocompleteContext.TABLE_ALIAS
+]
+
+
+@pytest.mark.parametrize("context", _DISPATCHED_CONTEXTS)
+def test_every_previously_handled_context_still_has_a_dispatch_entry(engine, context):
+    """Pins the dispatch tables' coverage down directly: a context dropped
+    from _CONTEXT_SUGGESTION_METHOD_NAMES/_GROUP_OR_ORDER_BY_CONTEXTS by a
+    future edit would otherwise silently fall back to returning []
+    (the same path TABLE_ALIAS already takes on purpose) instead of failing
+    a test."""
+    is_mapped = context in engine._CONTEXT_SUGGESTION_METHOD_NAMES
+    is_group_or_order = context in engine._GROUP_OR_ORDER_BY_CONTEXTS
+    assert is_mapped or is_group_or_order, (
+        f"{context} has no suggestion handler registered"
+    )
+    if is_mapped:
+        method_name = engine._CONTEXT_SUGGESTION_METHOD_NAMES[context]
+        assert callable(getattr(engine, method_name, None)), (
+            f"{context} maps to {method_name!r}, which isn't a real method"
+        )
+
+
+def test_table_alias_context_is_the_one_deliberate_gap_and_returns_no_suggestions(
+    engine,
+):
+    # Not a bug this item introduced: the original if/elif chain never had
+    # a TABLE_ALIAS branch either, so it always fell through to the empty
+    # list. Pinned down explicitly so a future change can't silently start
+    # dispatching it (or stop dispatching some other context) unnoticed.
+    assert AutocompleteContext.TABLE_ALIAS not in engine._CONTEXT_SUGGESTION_METHOD_NAMES
+    assert AutocompleteContext.TABLE_ALIAS not in engine._GROUP_OR_ORDER_BY_CONTEXTS
+    assert engine._get_suggestions_for_context(
+        AutocompleteContext.TABLE_ALIAS, "", "SELECT * FROM {csv:a.csv} "
+    ) == []
+
+
+@pytest.mark.parametrize("context", _DISPATCHED_CONTEXTS)
+def test_get_suggestions_for_context_never_raises_and_stays_sorted(engine, context):
+    """A broad smoke test across every dispatched context (not just the
+    ones exercised by get_suggestions() round-trips elsewhere in this
+    file): each extracted method must run cleanly with no
+    metadata_provider configured, and the dispatcher's shared final sort
+    must still apply no matter which method produced the list."""
+    suggestions = engine._get_suggestions_for_context(context, "", "placeholder")
+    scores = [s.score for s in suggestions]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_suggestions_for_datasource_scale_offers_six_resolutions_highest_first(engine):
+    # One of the purely-static branches (no metadata_provider involved):
+    # a direct test of the extracted method itself, matching the exact
+    # values/order the old inline branch built.
+    suggestions = engine._suggestions_for_datasource_scale("", "")
+    assert [s.text for s in suggestions] == ["30", "10", "250", "500", "1000", "100"]
+    assert suggestions[0].score == 100.0
+
+
+def test_suggestions_for_datasource_dataset_includes_static_hint_and_metadata_matches():
+    provider = MetadataProvider()
+    provider.register_datasource("gee:ERA5_LAND_HOURLY", ["temperature"])
+    engine = AutocompleteEngine(metadata_provider=provider)
+
+    suggestions = engine._suggestions_for_datasource_dataset("ERA5", "")
+    texts = [s.text for s in suggestions]
+    assert "ERA5_LAND}" in texts
+    # Auto-close behavior for a dataset pulled from metadata is preserved.
+    assert any(t.endswith("}") and t != "ERA5_LAND}" for t in texts)
+
+
+def test_suggestions_for_group_or_order_by_columns_adds_asc_desc_only_for_order_by(
+    engine,
+):
+    group_by = engine._suggestions_for_group_or_order_by_columns(
+        AutocompleteContext.GROUP_BY_COLUMNS, "", "GROUP BY "
+    )
+    order_by = engine._suggestions_for_group_or_order_by_columns(
+        AutocompleteContext.ORDER_BY_COLUMNS, "", "ORDER BY "
+    )
+    assert "ASC;" not in [s.text for s in group_by]
+    assert "ASC;" in [s.text for s in order_by]
+    assert "DESC;" in [s.text for s in order_by]
