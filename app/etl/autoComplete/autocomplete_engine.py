@@ -285,262 +285,367 @@ class AutocompleteEngine:
         match = re.search(r'[\w.{}:/-]*$', text)
         return match.group(0) if match else ""
     
+    # Code-quality scan, item 8/12: this dispatcher used to be one 257-line
+    # if/elif chain building each context's suggestion list inline. Every
+    # branch was already fully self-contained (only reading partial_word/
+    # text_before_cursor/self.metadata_provider, never another branch's
+    # state), so each one is now its own named, independently testable
+    # _suggestions_for_<context>() method; this just dispatches to the
+    # right one and keeps the final sort every context shared before.
+    _CONTEXT_SUGGESTION_METHOD_NAMES = {
+        AutocompleteContext.KEYWORD: "_suggestions_for_keyword",
+        AutocompleteContext.SELECT_COLUMNS: "_suggestions_for_select_columns",
+        AutocompleteContext.FROM_DATASOURCE: "_suggestions_for_from_datasource",
+        AutocompleteContext.DATASOURCE_LOCATION: "_suggestions_for_datasource_location",
+        AutocompleteContext.AFTER_LOCATION: "_suggestions_for_after_location",
+        AutocompleteContext.DATASOURCE_START_DATE: "_suggestions_for_datasource_start_date",
+        AutocompleteContext.DATASOURCE_END_DATE: "_suggestions_for_datasource_end_date",
+        AutocompleteContext.DATASOURCE_LONGITUDE: "_suggestions_for_datasource_longitude",
+        AutocompleteContext.DATASOURCE_LATITUDE: "_suggestions_for_datasource_latitude",
+        AutocompleteContext.DATASOURCE_SCALE: "_suggestions_for_datasource_scale",
+        AutocompleteContext.DATASOURCE_DATASET: "_suggestions_for_datasource_dataset",
+        AutocompleteContext.AFTER_SCALE: "_suggestions_for_after_scale",
+        AutocompleteContext.WHERE_CONDITION: "_suggestions_for_where_condition",
+        AutocompleteContext.JOIN_TABLE: "_suggestions_for_join_table",
+        AutocompleteContext.JOIN_CONDITION: "_suggestions_for_join_condition",
+        AutocompleteContext.COLUMN_QUALIFIED: "_suggestions_for_column_qualified",
+    }
+
+    #: GROUP_BY_COLUMNS and ORDER_BY_COLUMNS share one handler (identical
+    # except ORDER BY also offers ASC/DESC), so it isn't in the 1:1 map
+    # above - _get_suggestions_for_context dispatches to it directly.
+    _GROUP_OR_ORDER_BY_CONTEXTS = (
+        AutocompleteContext.GROUP_BY_COLUMNS,
+        AutocompleteContext.ORDER_BY_COLUMNS,
+    )
+
     def _get_suggestions_for_context(
-        self, 
-        context: AutocompleteContext, 
+        self,
+        context: AutocompleteContext,
         partial_word: str,
         text_before_cursor: str
     ) -> List[AutocompleteSuggestion]:
         """Get suggestions based on context"""
+        method_name = self._CONTEXT_SUGGESTION_METHOD_NAMES.get(context)
+        if method_name is not None:
+            suggestions = getattr(self, method_name)(partial_word, text_before_cursor)
+        elif context in self._GROUP_OR_ORDER_BY_CONTEXTS:
+            suggestions = self._suggestions_for_group_or_order_by_columns(
+                context, partial_word, text_before_cursor
+            )
+        else:
+            suggestions = []
+
+        suggestions.sort(key=lambda s: s.score, reverse=True)
+        return suggestions
+
+    def _suggestions_for_keyword(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return list(self._create_keyword_suggestions(partial_word))
+
+    def _suggestions_for_select_columns(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
         suggestions = []
-        
-        if context == AutocompleteContext.KEYWORD:
-            suggestions.extend(self._create_keyword_suggestions(partial_word))
-        
-        elif context == AutocompleteContext.SELECT_COLUMNS:
-            # Wildcard
-            if self._fuzzy_match('*', partial_word):
-                suggestions.append(AutocompleteSuggestion('*', '*', 'wildcard', 'Select all columns', 100.0))
-            
-            # Functions
-            suggestions.extend(self._create_function_suggestions(partial_word))
-            
-            # Common attributes (ALL climate/earth observation attributes)
-            suggestions.extend(self._create_attribute_suggestions(partial_word))
-            
-            # Columns from metadata
-            if self.metadata_provider:
-                columns = self.metadata_provider.get_columns(text_before_cursor)
-                suggestions.extend(self._create_column_suggestions(columns, partial_word))
-        
-        elif context == AutocompleteContext.FROM_DATASOURCE:
+
+        # Wildcard
+        if self._fuzzy_match('*', partial_word):
+            suggestions.append(AutocompleteSuggestion('*', '*', 'wildcard', 'Select all columns', 100.0))
+
+        # Functions
+        suggestions.extend(self._create_function_suggestions(partial_word))
+
+        # Common attributes (ALL climate/earth observation attributes)
+        suggestions.extend(self._create_attribute_suggestions(partial_word))
+
+        # Columns from metadata
+        if self.metadata_provider:
+            columns = self.metadata_provider.get_columns(text_before_cursor)
+            suggestions.extend(self._create_column_suggestions(columns, partial_word))
+
+        return suggestions
+
+    def _suggestions_for_from_datasource(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [AutocompleteSuggestion(
+            '{gee:', '{gee:project|start|end|lon|lat|scale|dataset}', 'syntax',
+            '💡 Start datasource with gee: prefix', 100.0
+        )]
+
+    def _suggestions_for_datasource_location(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = []
+
+        # Suggest gee: prefix
+        if not partial_word.startswith('gee:'):
             suggestions.append(AutocompleteSuggestion(
-                '{gee:', '{gee:project|start|end|lon|lat|scale|dataset}', 'syntax',
-                '💡 Start datasource with gee: prefix', 100.0
+                'gee:', 'gee:project-name', 'location',
+                '💡 Add gee: prefix for your project', 100.0
             ))
-        
-        elif context == AutocompleteContext.DATASOURCE_LOCATION:
-            # Suggest gee: prefix
-            if not partial_word.startswith('gee:'):
-                suggestions.append(AutocompleteSuggestion(
-                    'gee:', 'gee:project-name', 'location',
-                    '💡 Add gee: prefix for your project', 100.0
-                ))
-            
-            suggestions.append(AutocompleteSuggestion(
-                'gee:your-project', 'gee:your-project', 'location',
-                '💡 Enter your GEE project name', 95.0
-            ))
-            
-            # Get locations from metadata (public only)
-            if self.metadata_provider:
-                locations = self.metadata_provider.get_locations()
-                for loc in locations:
-                    full_loc = f"gee:{loc}" if not loc.startswith('gee:') else loc
-                    if self._fuzzy_match(full_loc, partial_word):
-                        score = self._calculate_score(full_loc, partial_word)
-                        suggestions.append(AutocompleteSuggestion(
-                            full_loc, full_loc, 'location',
-                            f'Project: {loc}', score
-                        ))
-        
-        elif context == AutocompleteContext.AFTER_LOCATION:
-            suggestions.append(AutocompleteSuggestion(
-                '|', '|start_date', 'syntax',
-                '💡 Add | then start date', 100.0
-            ))
-        
-        elif context == AutocompleteContext.DATASOURCE_START_DATE:
-            suggestions.extend([
-                AutocompleteSuggestion(
-                    '2024-01-01', '2024-01-01', 'date',
-                    '💡 Format: YYYY-MM-DD (Start date)', 100.0
-                ),
-                AutocompleteSuggestion(
-                    '2023-01-01', '2023-01-01', 'date',
-                    'Start: January 1, 2023', 95.0
-                ),
-                AutocompleteSuggestion(
-                    '2024-06-01', '2024-06-01', 'date',
-                    'Start: June 1, 2024', 90.0
-                ),
-            ])
-        
-        elif context == AutocompleteContext.DATASOURCE_END_DATE:
-            suggestions.extend([
-                AutocompleteSuggestion(
-                    '2024-12-31', '2024-12-31', 'date',
-                    '💡 Format: YYYY-MM-DD (End date)', 100.0
-                ),
-                AutocompleteSuggestion(
-                    '2023-12-31', '2023-12-31', 'date',
-                    'End: December 31, 2023', 95.0
-                ),
-                AutocompleteSuggestion(
-                    '2024-12-31', '2024-12-31', 'date',
-                    'End: December 31, 2024', 90.0
-                ),
-            ])
-        
-        elif context == AutocompleteContext.DATASOURCE_LONGITUDE:
-            suggestions.extend([
-                AutocompleteSuggestion(
-                    '30.5', '30.5', 'coordinate',
-                    '💡 Longitude in decimal degrees', 100.0
-                ),
-                AutocompleteSuggestion(
-                    '31.2357', '31.2357', 'coordinate',
-                    'Example: 31.2357°E', 95.0
-                ),
-                AutocompleteSuggestion(
-                    'longitude', 'longitude', 'column',
-                    'Use column name', 85.0
-                ),
-            ])
-        
-        elif context == AutocompleteContext.DATASOURCE_LATITUDE:
-            suggestions.extend([
-                AutocompleteSuggestion(
-                    '26.8', '26.8', 'coordinate',
-                    '💡 Latitude in decimal degrees', 100.0
-                ),
-                AutocompleteSuggestion(
-                    '30.0444', '30.0444', 'coordinate',
-                    'Example: 30.0444°N', 95.0
-                ),
-                AutocompleteSuggestion(
-                    'latitude', 'latitude', 'column',
-                    'Use column name', 85.0
-                ),
-            ])
-        
-        elif context == AutocompleteContext.DATASOURCE_SCALE:
-            suggestions.extend([
-                AutocompleteSuggestion(
-                    '30', '30', 'scale',
-                    '💡 30m resolution', 100.0
-                ),
-                AutocompleteSuggestion(
-                    '10', '10', 'scale',
-                    '10m resolution (high detail)', 98.0
-                ),
-                AutocompleteSuggestion(
-                    '250', '250', 'scale',
-                    '250m resolution', 95.0
-                ),
-                AutocompleteSuggestion(
-                    '500', '500', 'scale',
-                    '500m resolution', 90.0
-                ),
-                AutocompleteSuggestion(
-                    '1000', '1000', 'scale',
-                    '1km resolution', 85.0
-                ),
-                AutocompleteSuggestion(
-                    '100', '100', 'scale',
-                    '100m resolution', 80.0
-                ),
-            ])
-        
-        elif context == AutocompleteContext.DATASOURCE_DATASET:
-            suggestions.append(AutocompleteSuggestion(
-                'ERA5_LAND}', 'ERA5_LAND}', 'dataset',
-                '💡 Choose dataset (auto-closes })', 100.0
-            ))
-            
-            # Get all datasets from metadata
-            if self.metadata_provider:
-                datasets = self.metadata_provider.get_dataset_names()
-                for ds in datasets:
-                    if self._fuzzy_match(ds, partial_word):
-                        score = self._calculate_score(ds, partial_word)
-                        # Auto-close with }
-                        suggestions.append(AutocompleteSuggestion(
-                            ds + '}', ds + '}', 'dataset',
-                            f'Dataset: {ds} (auto-closes)', score
-                        ))
-        
-        elif context == AutocompleteContext.AFTER_SCALE:
-            suggestions.append(AutocompleteSuggestion(
-                '}', '}', 'syntax',
-                '💡 Close datasource definition', 100.0
-            ))
-        
-        elif context == AutocompleteContext.WHERE_CONDITION:
-            # Add ALL attributes
-            suggestions.extend(self._create_attribute_suggestions(partial_word))
-            
-            if self.metadata_provider:
-                columns = self.metadata_provider.get_columns(text_before_cursor)
-                suggestions.extend(self._create_column_suggestions(columns, partial_word))
-            
-            # Candidate keywords that make sense inside a WHERE condition.
-            # Filtered against self.KEYWORDS (now grammar-derived - see the
-            # class-level comment above) rather than suggested unconditionally:
-            # IN/BETWEEN/IS/NULL aren't tokens this grammar's lexer
-            # recognizes, so they used to be suggested here even though
-            # accepting one produced a syntax error (code-quality scan,
-            # item 5/12). If the grammar ever adds support for one of
-            # them, it starts appearing here automatically.
-            for kw in ['AND', 'OR', 'NOT', 'LIKE', 'IN', 'BETWEEN', 'IS', 'NULL']:
-                if kw not in self.KEYWORDS:
-                    continue
+
+        suggestions.append(AutocompleteSuggestion(
+            'gee:your-project', 'gee:your-project', 'location',
+            '💡 Enter your GEE project name', 95.0
+        ))
+
+        # Get locations from metadata (public only)
+        if self.metadata_provider:
+            locations = self.metadata_provider.get_locations()
+            for loc in locations:
+                full_loc = f"gee:{loc}" if not loc.startswith('gee:') else loc
+                if self._fuzzy_match(full_loc, partial_word):
+                    score = self._calculate_score(full_loc, partial_word)
+                    suggestions.append(AutocompleteSuggestion(
+                        full_loc, full_loc, 'location',
+                        f'Project: {loc}', score
+                    ))
+
+        return suggestions
+
+    def _suggestions_for_after_location(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [AutocompleteSuggestion(
+            '|', '|start_date', 'syntax',
+            '💡 Add | then start date', 100.0
+        )]
+
+    def _suggestions_for_datasource_start_date(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [
+            AutocompleteSuggestion(
+                '2024-01-01', '2024-01-01', 'date',
+                '💡 Format: YYYY-MM-DD (Start date)', 100.0
+            ),
+            AutocompleteSuggestion(
+                '2023-01-01', '2023-01-01', 'date',
+                'Start: January 1, 2023', 95.0
+            ),
+            AutocompleteSuggestion(
+                '2024-06-01', '2024-06-01', 'date',
+                'Start: June 1, 2024', 90.0
+            ),
+        ]
+
+    def _suggestions_for_datasource_end_date(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [
+            AutocompleteSuggestion(
+                '2024-12-31', '2024-12-31', 'date',
+                '💡 Format: YYYY-MM-DD (End date)', 100.0
+            ),
+            AutocompleteSuggestion(
+                '2023-12-31', '2023-12-31', 'date',
+                'End: December 31, 2023', 95.0
+            ),
+            AutocompleteSuggestion(
+                '2024-12-31', '2024-12-31', 'date',
+                'End: December 31, 2024', 90.0
+            ),
+        ]
+
+    def _suggestions_for_datasource_longitude(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [
+            AutocompleteSuggestion(
+                '30.5', '30.5', 'coordinate',
+                '💡 Longitude in decimal degrees', 100.0
+            ),
+            AutocompleteSuggestion(
+                '31.2357', '31.2357', 'coordinate',
+                'Example: 31.2357°E', 95.0
+            ),
+            AutocompleteSuggestion(
+                'longitude', 'longitude', 'column',
+                'Use column name', 85.0
+            ),
+        ]
+
+    def _suggestions_for_datasource_latitude(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [
+            AutocompleteSuggestion(
+                '26.8', '26.8', 'coordinate',
+                '💡 Latitude in decimal degrees', 100.0
+            ),
+            AutocompleteSuggestion(
+                '30.0444', '30.0444', 'coordinate',
+                'Example: 30.0444°N', 95.0
+            ),
+            AutocompleteSuggestion(
+                'latitude', 'latitude', 'column',
+                'Use column name', 85.0
+            ),
+        ]
+
+    def _suggestions_for_datasource_scale(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [
+            AutocompleteSuggestion(
+                '30', '30', 'scale',
+                '💡 30m resolution', 100.0
+            ),
+            AutocompleteSuggestion(
+                '10', '10', 'scale',
+                '10m resolution (high detail)', 98.0
+            ),
+            AutocompleteSuggestion(
+                '250', '250', 'scale',
+                '250m resolution', 95.0
+            ),
+            AutocompleteSuggestion(
+                '500', '500', 'scale',
+                '500m resolution', 90.0
+            ),
+            AutocompleteSuggestion(
+                '1000', '1000', 'scale',
+                '1km resolution', 85.0
+            ),
+            AutocompleteSuggestion(
+                '100', '100', 'scale',
+                '100m resolution', 80.0
+            ),
+        ]
+
+    def _suggestions_for_datasource_dataset(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = [AutocompleteSuggestion(
+            'ERA5_LAND}', 'ERA5_LAND}', 'dataset',
+            '💡 Choose dataset (auto-closes })', 100.0
+        )]
+
+        # Get all datasets from metadata
+        if self.metadata_provider:
+            datasets = self.metadata_provider.get_dataset_names()
+            for ds in datasets:
+                if self._fuzzy_match(ds, partial_word):
+                    score = self._calculate_score(ds, partial_word)
+                    # Auto-close with }
+                    suggestions.append(AutocompleteSuggestion(
+                        ds + '}', ds + '}', 'dataset',
+                        f'Dataset: {ds} (auto-closes)', score
+                    ))
+
+        return suggestions
+
+    def _suggestions_for_after_scale(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [AutocompleteSuggestion(
+            '}', '}', 'syntax',
+            '💡 Close datasource definition', 100.0
+        )]
+
+    def _suggestions_for_where_condition(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = []
+
+        # Add ALL attributes
+        suggestions.extend(self._create_attribute_suggestions(partial_word))
+
+        if self.metadata_provider:
+            columns = self.metadata_provider.get_columns(text_before_cursor)
+            suggestions.extend(self._create_column_suggestions(columns, partial_word))
+
+        # Candidate keywords that make sense inside a WHERE condition.
+        # Filtered against self.KEYWORDS (now grammar-derived - see the
+        # class-level comment above) rather than suggested unconditionally:
+        # IN/BETWEEN/IS/NULL aren't tokens this grammar's lexer
+        # recognizes, so they used to be suggested here even though
+        # accepting one produced a syntax error (code-quality scan,
+        # item 5/12). If the grammar ever adds support for one of
+        # them, it starts appearing here automatically.
+        for kw in ['AND', 'OR', 'NOT', 'LIKE', 'IN', 'BETWEEN', 'IS', 'NULL']:
+            if kw not in self.KEYWORDS:
+                continue
+            if self._fuzzy_match(kw, partial_word):
+                score = self._calculate_score(kw, partial_word)
+                suggestions.append(AutocompleteSuggestion(kw, kw, 'keyword', score=score))
+
+        return suggestions
+
+    def _suggestions_for_join_table(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        return [AutocompleteSuggestion(
+            '{gee:', '{gee:project|start|end|lon|lat|scale|dataset}', 'syntax',
+            'Start datasource with gee:', 100.0
+        )]
+
+    def _suggestions_for_join_condition(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = []
+
+        if self.metadata_provider:
+            qualified_cols = self.metadata_provider.get_qualified_columns(text_before_cursor)
+            suggestions.extend(self._create_column_suggestions(qualified_cols, partial_word))
+
+        return suggestions
+
+    def _suggestions_for_column_qualified(
+        self, partial_word: str, text_before_cursor: str
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = []
+
+        table_match = re.search(r'([A-Za-z_]\w*)\.$', text_before_cursor)
+        if table_match and self.metadata_provider:
+            table_alias = table_match.group(1)
+            # get_columns_for_table reads metadata_provider.table_aliases,
+            # which is only populated by _parse_query_for_tables - every
+            # other context that needs it gets that for free by going
+            # through get_columns()/get_qualified_columns() first, but
+            # this one calls get_columns_for_table directly, so without
+            # this it depends on some earlier, unrelated suggestion
+            # request having already parsed the same query's aliases.
+            self.metadata_provider._parse_query_for_tables(text_before_cursor)
+            columns = self.metadata_provider.get_columns_for_table(table_alias)
+            # partial_word here is "alias." (or "alias.partial_name") -
+            # _extract_partial_word's character class includes '.', so
+            # it always carries the "alias." prefix along with it. Column
+            # names never contain a literal '.', so fuzzy-matching them
+            # against that un-stripped prefix would fail almost every
+            # suggestion; only the part actually typed after the dot is
+            # the real filter for the column name itself.
+            column_partial = partial_word.rsplit(".", 1)[-1]
+            suggestions.extend(self._create_column_suggestions(columns, column_partial))
+
+        return suggestions
+
+    def _suggestions_for_group_or_order_by_columns(
+        self,
+        context: AutocompleteContext,
+        partial_word: str,
+        text_before_cursor: str,
+    ) -> List[AutocompleteSuggestion]:
+        suggestions = []
+
+        # Add ALL attributes
+        suggestions.extend(self._create_attribute_suggestions(partial_word))
+
+        if self.metadata_provider:
+            columns = self.metadata_provider.get_columns(text_before_cursor)
+            suggestions.extend(self._create_column_suggestions(columns, partial_word))
+
+        if context == AutocompleteContext.ORDER_BY_COLUMNS:
+            for kw in ['ASC;', 'DESC;']:
                 if self._fuzzy_match(kw, partial_word):
                     score = self._calculate_score(kw, partial_word)
-                    suggestions.append(AutocompleteSuggestion(kw, kw, 'keyword', score=score))
-        
-        elif context == AutocompleteContext.JOIN_TABLE:
-            suggestions.append(AutocompleteSuggestion(
-                '{gee:', '{gee:project|start|end|lon|lat|scale|dataset}', 'syntax',
-                'Start datasource with gee:', 100.0
-            ))
-        
-        elif context == AutocompleteContext.JOIN_CONDITION:
-            if self.metadata_provider:
-                qualified_cols = self.metadata_provider.get_qualified_columns(text_before_cursor)
-                suggestions.extend(self._create_column_suggestions(qualified_cols, partial_word))
-        
-        elif context == AutocompleteContext.COLUMN_QUALIFIED:
-            table_match = re.search(r'([A-Za-z_]\w*)\.$', text_before_cursor)
-            if table_match and self.metadata_provider:
-                table_alias = table_match.group(1)
-                # get_columns_for_table reads metadata_provider.table_aliases,
-                # which is only populated by _parse_query_for_tables - every
-                # other context that needs it gets that for free by going
-                # through get_columns()/get_qualified_columns() first, but
-                # this one calls get_columns_for_table directly, so without
-                # this it depends on some earlier, unrelated suggestion
-                # request having already parsed the same query's aliases.
-                self.metadata_provider._parse_query_for_tables(text_before_cursor)
-                columns = self.metadata_provider.get_columns_for_table(table_alias)
-                # partial_word here is "alias." (or "alias.partial_name") -
-                # _extract_partial_word's character class includes '.', so
-                # it always carries the "alias." prefix along with it. Column
-                # names never contain a literal '.', so fuzzy-matching them
-                # against that un-stripped prefix would fail almost every
-                # suggestion; only the part actually typed after the dot is
-                # the real filter for the column name itself.
-                column_partial = partial_word.rsplit(".", 1)[-1]
-                suggestions.extend(self._create_column_suggestions(columns, column_partial))
-        
-        elif context in [AutocompleteContext.GROUP_BY_COLUMNS, AutocompleteContext.ORDER_BY_COLUMNS]:
-            # Add ALL attributes
-            suggestions.extend(self._create_attribute_suggestions(partial_word))
-            
-            if self.metadata_provider:
-                columns = self.metadata_provider.get_columns(text_before_cursor)
-                suggestions.extend(self._create_column_suggestions(columns, partial_word))
-            
-            if context == AutocompleteContext.ORDER_BY_COLUMNS:
-                for kw in ['ASC;', 'DESC;']:
-                    if self._fuzzy_match(kw, partial_word):
-                        score = self._calculate_score(kw, partial_word)
-                        suggestions.append(AutocompleteSuggestion(
-                            kw, kw, 'keyword', 
-                            f'{kw[:-1]} (auto-adds ;)', score
-                        ))
-        
-        suggestions.sort(key=lambda s: s.score, reverse=True)
+                    suggestions.append(AutocompleteSuggestion(
+                        kw, kw, 'keyword',
+                        f'{kw[:-1]} (auto-adds ;)', score
+                    ))
+
         return suggestions
     
     def _create_keyword_suggestions(self, partial: str) -> List[AutocompleteSuggestion]:
