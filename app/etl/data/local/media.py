@@ -1,5 +1,4 @@
 from abc import ABC
-from enum import Enum
 from typing import Any
 
 from pandas import DataFrame
@@ -7,13 +6,6 @@ from pandas import DataFrame
 from app.cv.operation_main import get_details
 from app.cv.threading_main import read_and_detect
 from app.etl.data.base_data_types import FieldPathBase, IExtractor
-
-
-class MediaTypes(Enum):
-    """Media Types"""
-
-    IMAGES = "images"
-    VIDEO = "video"
 
 
 class IMedia(FieldPathBase, IExtractor, ABC):
