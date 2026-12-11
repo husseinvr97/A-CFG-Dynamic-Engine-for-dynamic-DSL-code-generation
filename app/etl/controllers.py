@@ -6,7 +6,7 @@ import logging
 import traceback
 from pandas import DataFrame
 
-from app.core.errors import LexerError, ParserError, PythonExecutionError
+from app.core.errors import CompilationError, LexerError, ParserError, PythonExecutionError
 from app.core.result_monad import Failure, Success
 
 logger = logging.getLogger(__name__)
@@ -18,7 +18,7 @@ def compile_to_python(
     Success[str],
     Failure[ParserError, None],
     Failure[LexerError, None],
-    Failure[str, None],
+    Failure[CompilationError, None],
 ]:
     """
     Compiles a SQL-like query string into equivalent Python code or returns an error if parsing fails.
@@ -29,11 +29,12 @@ def compile_to_python(
             - Erroneous query: "SELECT * FROM WHERE age > 30"
 
     Returns:
-        Union[Success[str], Failure[ParserError, None], Failure[LexerError, None], Failure[str, None]]:
+        Union[Success[str], Failure[ParserError, None], Failure[LexerError, None], Failure[CompilationError, None]]:
             - Success[str]: Contains the generated Python code if the query is successfully parsed.
             - Failure[ParserError, None]: Contains a `ParserError` object if parsing the query fails due to syntax issues.
             - Failure[LexerError, None]: Contains a `LexerError` object if tokenizing the query fails.
-            - Failure[str, None]: Contains a generic error message with the stack trace if an unexpected exception occurs.
+            - Failure[CompilationError, None]: Contains a `CompilationError` wrapping the stack trace if an
+              unexpected (non-Lexer/Parser) exception occurs - a bug in the compiler itself, not a syntax issue.
     """
     try:
 
@@ -49,9 +50,17 @@ def compile_to_python(
             return Success(str(parsing_result))  # type: ignore
     except (LexerError, ParserError) as ex:
         return Failure(ex, None)
-    except:
-        # Return a Failure monad containing the stack trace in case of an error
-        return Failure(traceback.format_exc())
+    except Exception as ex:
+        # Anything else here is a bug in the compiler itself, not a syntax
+        # error in the query - still wrapped as a typed exception the same
+        # way as LexerError/ParserError above (code-quality scan, item
+        # 9/12: this used to be a bare `except:` returning
+        # Failure(traceback.format_exc()), a plain string - the one
+        # Failure shape in this whole Result-monad convention that wasn't
+        # an Exception instance, and a bare except that would have
+        # swallowed SystemExit/KeyboardInterrupt/GeneratorExit too).
+        logger.exception("Unexpected error while compiling query")
+        return Failure(CompilationError(str(ex), traceback.format_exc()), None)
 
 
 def execute_python_code(
