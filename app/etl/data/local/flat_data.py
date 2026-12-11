@@ -1,5 +1,4 @@
 from abc import ABC
-from enum import Enum
 import os
 import re
 from typing import Any, override
@@ -10,14 +9,6 @@ from app.etl.data.base_data_types import (
     IExtractor,
     ILoader,
 )
-
-
-class FlatDataTypes(Enum):
-    CSV = "csv"
-    EXCEL = "excel"
-    JSON = "json"
-    XML = "xml"
-    HTML = "html"
 
 
 class IFlatData(FieldPathBase, IExtractor, ILoader, ABC):

@@ -1,6 +1,5 @@
 import re
 from abc import ABC, abstractmethod
-from enum import Enum
 from typing import final, override
 
 import sqlalchemy
@@ -11,11 +10,6 @@ from app.etl.data.base_data_types import (
     IExtractor,
     ILoader,
 )
-
-
-class DatabaseTypes(Enum):
-    MSSQL = "mssql"
-    SQLITE = "sqlite"
 
 
 # A single unquoted SQL identifier: letters/digits/underscore, not starting
