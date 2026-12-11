@@ -24,7 +24,14 @@ def scrape_band_info_robust(url):
                 try:
                     page.wait_for_selector("table.eecat", state="attached", timeout=3000)
                     has_table = True
-                except:
+                except PlaywrightTimeout:
+                    # The table genuinely isn't on the page yet (code-quality
+                    # scan, item 9/12: this was a bare `except:`, silently
+                    # treating ANY error here - not just "not found in time" -
+                    # as "no table", and swallowing
+                    # SystemExit/KeyboardInterrupt/GeneratorExit too).
+                    # PlaywrightTimeout was already imported for exactly
+                    # this but never actually used until now.
                     has_table = False
 
                 
@@ -44,9 +51,16 @@ def scrape_band_info_robust(url):
                                 
                                 page.wait_for_selector("table.eecat", state="visible", timeout=2000)
                                 has_table = True
-                                break 
-                            except:
-                                pass 
+                                break
+                            except PlaywrightTimeout:
+                                # Same narrowing as above and for the same
+                                # reason: this tab didn't reveal the table
+                                # in time, so the loop tries the next tab
+                                # name - a real bug in the click/locator
+                                # code above should surface instead of
+                                # being silently treated as "try the next
+                                # tab".
+                                pass
 
                 if not has_table:
                     pass

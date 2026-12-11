@@ -623,6 +623,11 @@ class MapVisualizationWindow(ctk.CTkToplevel):
         if self.map_file_path and os.path.exists(self.map_file_path):
             try:
                 os.remove(self.map_file_path)
-            except:
+            except Exception:
+                # Best-effort cleanup only (code-quality scan, item 9/12:
+                # was a bare `except:`, which would also have swallowed
+                # SystemExit/KeyboardInterrupt/GeneratorExit - narrowed to
+                # Exception so only genuine failures to remove the temp
+                # file, e.g. it's already gone or still open, are ignored).
                 pass
         super().destroy()
