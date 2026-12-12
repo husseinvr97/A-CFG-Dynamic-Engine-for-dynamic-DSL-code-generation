@@ -11,6 +11,10 @@ from app.gui.base_frame import BaseFrame
 from app.gui.results_frame.table_result_frame.table_widget import TableWidget
 from app.gui.results_frame.table_result_frame.visualization import visualize
 from app.gui.results_frame.table_result_frame.map_visualization import MapVisualizationWindow
+from app.gui.results_frame.table_result_frame.result_views import (
+    RESULT_VIEWS,
+    available_result_view_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +62,6 @@ class TableResultFrame(BaseFrame):
             width=150,
         )
         
-        # Add "Show Visualization" button
-        self.visualize_button = ctk.CTkButton(
-            self.button_frame,
-            text="Show Visualization",
-            command=lambda: visualize(self, self.get_table()),
-            width=150,
-        )
-        
         # Add "Save CSV" button
         self.save_csv_button = ctk.CTkButton(
             self.button_frame,
@@ -76,16 +72,25 @@ class TableResultFrame(BaseFrame):
             hover_color="#2C5186"
         )
 
-        # Add "Show on Map" button with enhanced styling
-        self.map_button = ctk.CTkButton(
-            self.button_frame,
-            text="Show on Map",
-            command=self.show_map,
-            width=150,
-            fg_color="#2B7A0B",
-            hover_color="#1f5a08"
-        )
-        
+        # Result-view buttons ("Show Visualization" / "Show on Map", and any
+        # further view added to RESULT_VIEWS in the future) are built from
+        # that registry instead of one hardcoded CTkButton per view - see
+        # result_views.py.
+        self._result_view_buttons: Dict[str, ctk.CTkButton] = {}
+        for view in RESULT_VIEWS:
+            style_kwargs: Dict[str, str] = {}
+            if view.fg_color:
+                style_kwargs["fg_color"] = view.fg_color
+            if view.hover_color:
+                style_kwargs["hover_color"] = view.hover_color
+            self._result_view_buttons[view.key] = ctk.CTkButton(
+                self.button_frame,
+                text=view.label,
+                command=lambda view=view: getattr(self, view.open_method)(),
+                width=view.width,
+                **style_kwargs,
+            )
+
         # Store table data for filtering and sorting
         self.full_data: DataFrame = DataFrame()
         self.current_view: DataFrame = DataFrame()
@@ -102,12 +107,14 @@ class TableResultFrame(BaseFrame):
         self.sort_button.pack(side="left", padx=4)
         self.delete_column_button.pack(side="left", padx=4)
         self.compute_column_button.pack(side="left", padx=4)
-        self.visualize_button.pack(side="left", padx=4)
+        self._result_view_buttons["chart"].pack(side="left", padx=4)
         self.save_csv_button.pack(side="left", padx=4)
-        self.map_button.pack(side="left", padx=4)
-        
-        # Initially hide the map button (will show only for GEE queries)
-        self.map_button.pack_forget()
+        self._result_view_buttons["map"].pack(side="left", padx=4)
+
+        # Show/hide each result-view button according to its own
+        # availability rule (e.g. the map view only becomes available once
+        # a GEE query's metadata is set - see set_gee_metadata() below).
+        self._refresh_result_view_visibility()
         
         if ctk.get_appearance_mode().lower() == "dark":
             self.change_table_theme("dark")
@@ -128,14 +135,14 @@ class TableResultFrame(BaseFrame):
         self.current_view = DataFrame()
         # Clear GEE metadata when table is cleared
         self.gee_metadata = None
-        # Hide map button when table is cleared
-        self.map_button.pack_forget()
+        # Hide any result-view button that's no longer available (currently
+        # just the map view, which needs GEE metadata).
+        self._refresh_result_view_visibility()
 
     def set_gee_metadata(self, metadata: Optional[Dict]) -> None:
-        """Store Google Earth Engine query metadata and show/hide map button"""
+        """Store Google Earth Engine query metadata and show/hide result-view buttons"""
         self.gee_metadata = metadata
-        
-        # Show map button only if we have GEE metadata
+
         if metadata is not None:
             # Format metadata for display
             if isinstance(metadata, list):
@@ -145,14 +152,32 @@ class TableResultFrame(BaseFrame):
             else:
                 self.datasets_label.configure(text=f"Dataset: {metadata['dataset']}")
                 logger.debug(f"GEE dataset: {metadata['dataset']}")
-            
-            # Show the map button
-            self.map_button.pack(side="left", padx=5)
         else:
-            # Hide the datasets label and map button for non-GEE queries
+            # Hide the datasets label for non-GEE queries
             self.datasets_label.configure(text="")
-            self.map_button.pack_forget()
-    
+
+        # Show/hide each result-view button according to its own
+        # availability rule (see result_views.py).
+        self._refresh_result_view_visibility()
+
+    def _refresh_result_view_visibility(self) -> None:
+        """Show every result-view button RESULT_VIEWS currently makes
+        available, and hide the rest - the single place that decides this,
+        replacing what used to be a separate map_button.pack()/pack_forget()
+        call duplicated across __init__, set_gee_metadata() and
+        clear_table()."""
+        visible_keys = available_result_view_keys(self)
+        for view in RESULT_VIEWS:
+            button = self._result_view_buttons[view.key]
+            if view.key in visible_keys:
+                button.pack(side="left", padx=4)
+            else:
+                button.pack_forget()
+
+    def _open_chart_view(self) -> None:
+        """Open the standard chart/count-plot/histogram visualizer"""
+        visualize(self, self.get_table())
+
     def show_map(self):
         """Open enhanced map visualization window with data"""
         # Pass both metadata and actual data to the map window

@@ -12,6 +12,10 @@ from pandas import DataFrame
 from app.gui.results_frame.table_result_frame.multi_selection_dropdown import (
     MultiSelectionDropDown,
 )
+from app.gui.results_frame.table_result_frame.chart_types import (
+    CHART_TYPES,
+    resolve_chart_type,
+)
  
 # ── Global style applied once at import time ─────────────────────────────────
 matplotlib.rcParams.update({
@@ -53,18 +57,15 @@ class DataVisualizer:
  
         self.tabview = ctk.CTkTabview(self.popup, height=720)
         self.tabview.pack(expand=True, fill="both", padx=12, pady=6)
- 
-        self.tab1 = self.tabview.add("📈  Charts")
-        self.tab2 = self.tabview.add("📊  Count Plot")
-        self.tab3 = self.tabview.add("🔢  Histogram")
- 
-        self.setup_standard_plots_tab()
-        self.setup_count_plot_tab()
-        self.setup_histogram_tab()
+
+        for chart_type in CHART_TYPES:
+            tab = self.tabview.add(chart_type.label)
+            getattr(self, chart_type.setup_method)(tab)
+
         self.setup_buttons()
- 
+
     # ── Tab 1 – Scatter / Line / Bar ──────────────────────────────────────────
-    def setup_standard_plots_tab(self):
+    def setup_standard_plots_tab(self, tab):
         all_columns     = self.data_frame.columns.tolist()
         numeric_columns = self.data_frame.select_dtypes(include=["number"]).columns.tolist()
         cat_columns     = ["None"] + self.data_frame.select_dtypes(
@@ -72,7 +73,7 @@ class DataVisualizer:
         ).columns.tolist()
  
         # ── Controls panel ────────────────────────────────────────────────────
-        self.control_frame = ctk.CTkScrollableFrame(self.tab1, height=200)
+        self.control_frame = ctk.CTkScrollableFrame(tab, height=200)
         self.control_frame.pack(fill="x", padx=10, pady=(8, 4))
  
         self._make_grid(self.control_frame, columns=3)
@@ -119,17 +120,17 @@ class DataVisualizer:
         self.chart_title_entry.grid(row=5, column=0, columnspan=3, padx=8, pady=(4, 8), sticky="ew")
  
         # ── Plot frame ────────────────────────────────────────────────────────
-        self.plot_frame = ctk.CTkFrame(self.tab1)
+        self.plot_frame = ctk.CTkFrame(tab)
         self.plot_frame.pack(fill="both", expand=True, padx=10, pady=4)
  
     # ── Tab 2 – Count Plot ────────────────────────────────────────────────────
-    def setup_count_plot_tab(self):
+    def setup_count_plot_tab(self, tab):
         all_columns = self.data_frame.columns.tolist()
         cat_columns = ["None"] + self.data_frame.select_dtypes(
             include=["object", "category"]
         ).columns.tolist()
  
-        self.countplot_control = ctk.CTkFrame(self.tab2)
+        self.countplot_control = ctk.CTkFrame(tab)
         self.countplot_control.pack(fill="x", padx=10, pady=(8, 4))
  
         self._make_grid(self.countplot_control, columns=2)
@@ -150,17 +151,17 @@ class DataVisualizer:
             variable=self.countplot_hue_var, width=200
         ).grid(row=1, column=1, padx=8, pady=4, sticky="ew")
  
-        self.countplot_frame = ctk.CTkFrame(self.tab2)
+        self.countplot_frame = ctk.CTkFrame(tab)
         self.countplot_frame.pack(fill="both", expand=True, padx=10, pady=4)
  
     # ── Tab 3 – Histogram ─────────────────────────────────────────────────────
-    def setup_histogram_tab(self):
+    def setup_histogram_tab(self, tab):
         numeric_columns = self.data_frame.select_dtypes(include=["number"]).columns.tolist()
         cat_columns     = ["None"] + self.data_frame.select_dtypes(
             include=["object", "category"]
         ).columns.tolist()
  
-        self.hist_control = ctk.CTkFrame(self.tab3)
+        self.hist_control = ctk.CTkFrame(tab)
         self.hist_control.pack(fill="x", padx=10, pady=(8, 4))
  
         self._make_grid(self.hist_control, columns=3)
@@ -189,7 +190,7 @@ class DataVisualizer:
             variable=self.hist_hue_var, width=180
         ).grid(row=1, column=2, padx=8, pady=4, sticky="ew")
  
-        self.hist_frame = ctk.CTkFrame(self.tab3)
+        self.hist_frame = ctk.CTkFrame(tab)
         self.hist_frame.pack(fill="both", expand=True, padx=10, pady=4)
  
     # ── Action buttons ────────────────────────────────────────────────────────
@@ -470,13 +471,8 @@ class DataVisualizer:
     # ── Route to correct generator ────────────────────────────────────────────
     def generate_graph(self):
         self.clear_current_plot()
-        tab = self.tabview.get()
-        if "Count" in tab:
-            self.generate_count_plot()
-        elif "Histogram" in tab:
-            self.generate_histogram()
-        else:
-            self.generate_standard_plot()
+        chart_type = resolve_chart_type(self.tabview.get())
+        getattr(self, chart_type.generate_method)()
  
     # ── Save ──────────────────────────────────────────────────────────────────
     def save_figure(self):
