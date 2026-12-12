@@ -163,10 +163,20 @@ def test_point_query_with_multiple_datasets_still_auto_joins(fake_ee):
 
     assert isinstance(df, pd.DataFrame)
     assert not df.empty
-    assert _FakeImageCollection.constructed_with == [
+    # Quality-scan note (item 12/12: multi-dataset fetches now run
+    # concurrently via a thread pool - see _fetch_all() in remote_data.py)
+    # - which of several worker threads actually calls ee.ImageCollection()
+    # first is unspecified, so this only asserts which datasets reached
+    # Earth Engine, not the order _FakeImageCollection recorded them being
+    # constructed in. The joined output's own row/column ordering is
+    # unaffected: _fetch_all() still returns per-dataset results in
+    # `datasets` order regardless of completion order, which is what the
+    # auto-join loop actually combines.
+    assert set(_FakeImageCollection.constructed_with) == {
         "MODIS/061/MOD11A1",
         "USGS/SRTMGL1_003",
-    ]
+    }
+    assert len(_FakeImageCollection.constructed_with) == 2
 
 
 def test_area_polygon_form_is_unaffected_by_the_point_form_fix(fake_ee):

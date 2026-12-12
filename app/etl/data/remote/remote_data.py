@@ -1,9 +1,38 @@
+from concurrent.futures import ThreadPoolExecutor
 from pandas import DataFrame
 from app.etl.data.base_data_types import IExtractor, FieldPathBase
 from app.etl.data.remote.gee.google_earth_api_data_collector import (
     GoogleEarthAPIDataCollector,
 )
 import re
+
+
+def _fetch_all(fetch_one, items):
+    """Run fetch_one(item) for every item in items (quality scan, item
+    12/12: parallelize sequential I/O).
+
+    Each call is an independent, I/O-bound Earth Engine network request
+    (collector.collect()/collect_area()'s getRegion(...).getInfo()) with
+    no data dependency on any other dataset's fetch - the results are
+    only combined afterwards, by the auto-join loops just below each
+    call site in extract(). They used to run one at a time in a plain
+    for loop, so fetching N datasets took N times as long as fetching
+    one, even though nothing required that. A thread pool is appropriate
+    here specifically because each call spends almost all of its time
+    blocked waiting on the network, not on the GIL - the same reasoning
+    ai_assistant/ThreadScrapper.py already applies to its own per-dataset
+    Playwright scraping via the same concurrent.futures.ThreadPoolExecutor.
+
+    Returns results in `items` order - not completion order - via
+    ThreadPoolExecutor.map()'s own ordering guarantee, so the auto-join
+    loops see the exact same per-dataset ordering (and therefore the
+    exact same joined output) they always have. A single item skips the
+    pool entirely, since there's nothing to overlap.
+    """
+    if len(items) == 1:
+        return [fetch_one(items[0])]
+    with ThreadPoolExecutor(max_workers=min(len(items), 8)) as executor:
+        return list(executor.map(fetch_one, items))
 
 
 class GEEDataExtractor(FieldPathBase, IExtractor):
@@ -85,16 +114,15 @@ class GEEDataExtractor(FieldPathBase, IExtractor):
                 for lon, lat in pairs
             ]
 
-            dfs = []
-
-            for dataset in datasets:
-                df = collector.collect_area(
+            dfs = _fetch_all(
+                lambda dataset: collector.collect_area(
                     dataset=dataset,
                     start_date=start,
                     end_date=end,
                     coordinates=coords,
-                )
-                dfs.append(df)
+                ),
+                datasets,
+            )
 
             if len(dfs) == 1:
                 return dfs[0]
@@ -130,25 +158,23 @@ class GEEDataExtractor(FieldPathBase, IExtractor):
 
         collector = GoogleEarthAPIDataCollector(projectname=project)
 
-        dfs = []
-
-        for dataset in datasets:
-            # Known-issue fix: collect()'s old signature had no `dataset`
-            # parameter at all, so this keyword-argument call always raised
-            # a TypeError before ever reaching Earth Engine. `dataset=`
-            # (not the old `satellite=`) to match collect_area()'s own
-            # parameter name just below, now that both route through the
-            # same generic, arbitrary-dataset loader.
-            df = collector.collect(
+        # Known-issue fix: collect()'s old signature had no `dataset`
+        # parameter at all, so this keyword-argument call always raised a
+        # TypeError before ever reaching Earth Engine. `dataset=` (not the
+        # old `satellite=`) to match collect_area()'s own parameter name
+        # just below, now that both route through the same generic,
+        # arbitrary-dataset loader.
+        dfs = _fetch_all(
+            lambda dataset: collector.collect(
                 dataset=dataset,
                 start_date=start,
                 end_date=end,
                 longitude=float(lon),
                 latitude=float(lat),
                 scale=float(scale),
-            )
-
-            dfs.append(df)
+            ),
+            datasets,
+        )
 
         # Single dataset
         if len(dfs) == 1:
